@@ -64,8 +64,6 @@ export const STATIONS = [
     'Indus River Crossing (Khushal Garh)',
     'Adhi Zero Point Valve Assembly',
     'Shahpur Zero Valve Assembly',
-
-
 ];
 
 export const EXPENSE_HEADS = [

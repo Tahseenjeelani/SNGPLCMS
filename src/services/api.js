@@ -2,8 +2,17 @@
 // Thin fetch wrapper around the backend API. The API is the only source of
 // truth for application data; nothing is cached in the browser except the
 // sign-in token.
-const RAW_BASE_URL = process.env.REACT_APP_API_URL || '/api';
-const API_URL = RAW_BASE_URL.replace(/\/+$/, '');
+// Every route lives under /api, so REACT_APP_API_URL may be given with or
+// without that suffix ("https://api.example.com" and
+// "https://api.example.com/api" are both accepted). When it is not set the
+// app uses a relative /api, which the dev server proxies to the backend.
+function resolveBaseUrl(raw) {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '/api';
+    return /\/api$/i.test(trimmed) ? trimmed : `${trimmed}/api`;
+}
+
+const API_URL = resolveBaseUrl(process.env.REACT_APP_API_URL);
 
 const TOKEN_KEY = 'sngl_token';
 const REQUEST_TIMEOUT_MS = 15000;

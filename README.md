@@ -117,7 +117,8 @@ npm run build      # static files in build/
 `REACT_APP_API_URL` overrides the API base path (default `/api`). Set it to the
 full backend URL when the API is served from another origin, for example
 `REACT_APP_API_URL=https://api.example.com/api`, and add the frontend's origin
-to `CORS_ORIGIN`.
+to `CORS_ORIGIN`. The trailing `/api` is optional: `https://api.example.com`
+and `https://api.example.com/api` both resolve to the same base.
 
 ---
 
@@ -224,13 +225,16 @@ Complaint IDs contain slashes; URL-encode them in paths
 
 ## Deployment
 
-- **Backend** – deploy `backend/` as its own service. `backend/zbpack.json`
-  (Zeabur) assumes the service's root directory is `backend`, so `app_dir: "/"`
-  and `node server.js` resolve correctly. Set the environment variables above
-  in the platform, and point `MONGODB_URI` at the managed database.
+- **Backend** – deploy `backend/` as its own service, for example on Render
+  with Root Directory `backend`, build command `npm ci` (or `npm install`) and
+  start command `node server.js`. Set the environment variables above in the
+  platform. `JWT_SECRET` and `MONGODB_URI` are mandatory, and `CORS_ORIGIN` must
+  list the frontend's origin. `backend/zbpack.json` is the equivalent
+  configuration for Zeabur and also assumes the service root is `backend`.
 - **Frontend** – build with `npm run build` and serve `build/` as a static
-  site. Set `REACT_APP_API_URL` if the API is on another origin, and add that
-  origin to the backend's `CORS_ORIGIN`.
+  site (Netlify, Vercel, …). Set `REACT_APP_API_URL` to the backend's URL when
+  the API is on another origin, and add the frontend's origin to the backend's
+  `CORS_ORIGIN`.
 
 ---
 

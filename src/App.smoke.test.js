@@ -131,6 +131,7 @@ function mockFetch(url, options = {}) {
         return jsonResponse({ token: 'token-1', user: { id: 'u1', email: 'admin@example.com', name: 'Admin User', role: 'admin' } });
     }
     if (path === '/auth/me') return jsonResponse({ user: { id: 'u1', email: 'admin@example.com', name: 'Admin User', role: 'admin' } });
+    if (path === '/health') return jsonResponse({ status: 'ok', database: 'connected' });
     if (path.startsWith('/dashboard/stats')) return jsonResponse(stats);
     if (path === '/dashboard/recent-activities') {
         return jsonResponse([{ id: '01/07/2026', type: 'COMPLAINT', title: 'Complaint 01/07/2026', description: 'Wah Terminal - Ali', status: 'Open', timestamp: '2026-07-01T08:00:00.000Z' }]);
@@ -339,4 +340,14 @@ test('login, session restore and the main screens', async () => {
     await renderAt('/complaints');
     expect(text()).toContain('Sign in');
     expect(localStorage.getItem('sngl_token')).toBeNull();
+
+    // 11. A server that refuses this site's origin says so on the login page.
+    global.fetch = jest.fn((url, options) => {
+        if (url.endsWith('/api/health')) return jsonResponse({ message: 'Origin is not allowed by CORS' }, 403);
+        return mockFetch(url, options);
+    });
+    localStorage.clear();
+    await renderAt('/dashboard');
+    expect(text()).toContain('Sign in');
+    expect(text()).toContain('CORS_ORIGIN');
 });

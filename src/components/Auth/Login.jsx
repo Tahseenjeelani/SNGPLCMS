@@ -14,12 +14,21 @@ const Login = () => {
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
     const [submitting, setSubmitting] = useState(false);
+    const [serverWarning, setServerWarning] = useState('');
 
     // A hosted backend can be asleep. Touching it as soon as the sign-in page
-    // opens lets it start up while the credentials are being typed. Failures
-    // are ignored: sign-in reports whatever is really wrong.
+    // opens lets it start up while the credentials are being typed. A refusal
+    // or a missing route is a configuration problem worth showing at once;
+    // anything else (still starting, no connection) is left to sign-in.
     useEffect(() => {
-        api.health().catch(() => {});
+        let cancelled = false;
+        api.health().catch(err => {
+            if (cancelled || !err.status || err.status >= 500) return;
+            setServerWarning(err.status === 403
+                ? 'This site is not allowed to call the API. The server must list this address in CORS_ORIGIN.'
+                : `The API is not answering as expected (HTTP ${err.status}).`);
+        });
+        return () => { cancelled = true; };
     }, []);
 
     const handleSubmit = async (event) => {
@@ -48,6 +57,7 @@ const Login = () => {
                     </div>
                 </div>
 
+                {serverWarning && <div className="alert alert-danger">{serverWarning}</div>}
                 {error && <div className="alert alert-danger">{error}</div>}
 
                 <form onSubmit={handleSubmit}>

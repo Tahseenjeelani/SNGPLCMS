@@ -16,6 +16,15 @@ const API_URL = resolveBaseUrl(process.env.REACT_APP_API_URL);
 
 const TOKEN_KEY = 'sngl_token';
 const REQUEST_TIMEOUT_MS = 15000;
+// A hosted backend can be asleep when the first request arrives, so sign-in
+// and the wake-up ping are given far longer than an ordinary request. Sign-in
+// keeps trying for up to SIGN_IN_BUDGET_MS in total.
+const SIGN_IN_TIMEOUT_MS = 60000;
+const SIGN_IN_BUDGET_MS = 75000;
+const SIGN_IN_RETRIES = 20;
+const RETRY_DELAY_MS = 3000;
+// Statuses a reverse proxy returns while the server is still starting.
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 
 // Dispatched when the server rejects the token so AuthContext can sign out.
 export const UNAUTHORIZED_EVENT = 'sngl:unauthorized';
@@ -40,23 +49,15 @@ export const tokenStore = {
     }
 };
 
-async function request(path, { method = 'GET', body } = {}) {
+const wait = (ms) => new Promise(resolve => { setTimeout(resolve, ms); });
+
+const isOnline = () => typeof navigator === 'undefined' || navigator.onLine !== false;
+
+async function send(url, options, timeout) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-    const headers = { Accept: 'application/json' };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const token = tokenStore.get();
-    if (token) headers.Authorization = `Bearer ${token}`;
-
-    let response;
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
-        response = await fetch(`${API_URL}${path}`, {
-            method,
-            headers,
-            body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: controller.signal
-        });
+        return await fetch(url, { ...options, signal: controller.signal });
     } catch (err) {
         if (err.name === 'AbortError') {
             throw new ApiError('The request timed out. Please try again.');
@@ -65,6 +66,47 @@ async function request(path, { method = 'GET', body } = {}) {
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function request(path, { method = 'GET', body, timeout = REQUEST_TIMEOUT_MS, retries, budget } = {}) {
+    // Reads and sign-in can be repeated safely. Writes are never retried:
+    // the server may have stored the record before the connection dropped.
+    const repeatable = method === 'GET' || path === '/auth/login';
+    const maxRetries = retries === undefined ? (repeatable ? 1 : 0) : retries;
+    const deadline = budget === undefined ? Infinity : Date.now() + budget;
+
+    const headers = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const token = tokenStore.get();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const options = {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined
+    };
+
+    let response = null;
+    let failure = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        if (attempt > 0) await wait(RETRY_DELAY_MS);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+
+        failure = null;
+        try {
+            response = await send(`${API_URL}${path}`, options, Math.min(timeout, remaining));
+        } catch (err) {
+            response = null;
+            failure = err;
+        }
+
+        // Only a dropped connection or a "still starting" gateway status is
+        // worth another attempt, and never while the browser is offline.
+        const retryable = failure !== null || RETRYABLE_STATUSES.has(response.status);
+        if (!retryable || attempt === maxRetries || !isOnline() || Date.now() >= deadline) break;
+    }
+    if (failure) throw failure;
+    if (!response) throw new ApiError('Cannot reach the server. Check your connection and try again.');
 
     if (response.status === 401 && path !== '/auth/login') {
         tokenStore.clear();
@@ -84,8 +126,16 @@ const id = encodeURIComponent;
 
 export const api = {
     // ─── Authentication ───────────────────────────────────────────
-    login: (email, password) => request('/auth/login', { method: 'POST', body: { email, password } }),
+    login: (email, password) => request('/auth/login', {
+        method: 'POST',
+        body: { email, password },
+        timeout: SIGN_IN_TIMEOUT_MS,
+        retries: SIGN_IN_RETRIES,
+        budget: SIGN_IN_BUDGET_MS
+    }),
     getMe: () => request('/auth/me'),
+    /** Public liveness check; also wakes a backend that sleeps when idle. */
+    health: () => request('/health', { timeout: SIGN_IN_TIMEOUT_MS, retries: 0 }),
 
     // ─── Complaints ───────────────────────────────────────────────
     getComplaints: () => request('/complaints'),

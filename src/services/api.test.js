@@ -68,6 +68,15 @@ describe('requests', () => {
         expect(global.fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer token-1');
     });
 
+    test('the public health check needs no token', async () => {
+        global.fetch = jest.fn(() => jsonResponse({ status: 'ok', database: 'connected' }));
+
+        await expect(api.health()).resolves.toEqual({ status: 'ok', database: 'connected' });
+
+        expect(global.fetch.mock.calls[0][0]).toBe('/api/health');
+        expect(global.fetch.mock.calls[0][1].headers.Authorization).toBeUndefined();
+    });
+
     test('a failed request becomes an ApiError carrying the server message', async () => {
         global.fetch = jest.fn(() => jsonResponse({ message: 'Insufficient stock for Cement' }, 400));
 
@@ -108,6 +117,116 @@ describe('requests', () => {
     test('a network failure is reported in plain language', async () => {
         global.fetch = jest.fn(() => Promise.reject(new TypeError('Failed to fetch')));
 
-        await expect(api.getStock()).rejects.toThrow('Cannot reach the server');
+        await expect(api.createComplaint({})).rejects.toThrow('Cannot reach the server');
+    });
+});
+
+describe('retries and timeouts', () => {
+    // Lets pending promise callbacks run without touching the fake clock.
+    const flush = async (times = 12) => {
+        for (let i = 0; i < times; i += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await Promise.resolve();
+        }
+    };
+
+    beforeEach(() => { jest.useFakeTimers(); });
+    afterEach(() => { jest.useRealTimers(); });
+
+    test('sign-in keeps trying while the server is still starting', async () => {
+        global.fetch = jest.fn()
+            .mockResolvedValueOnce({ ok: false, status: 503, json: () => Promise.resolve({}) })
+            .mockResolvedValueOnce({ ok: false, status: 502, json: () => Promise.resolve({}) })
+            .mockResolvedValueOnce(jsonResponse({ token: 'token-1', user: { id: 'u1' } }));
+
+        const promise = api.login('a@b.c', 'correct-horse');
+        await flush();
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+
+        jest.advanceTimersByTime(3000);
+        await flush();
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+
+        jest.advanceTimersByTime(3000);
+        await flush();
+
+        await expect(promise).resolves.toMatchObject({ token: 'token-1' });
+        expect(global.fetch).toHaveBeenCalledTimes(3);
+    });
+
+    test('sign-in waits up to a minute for a slow server, then gives up', async () => {
+        // Never answers; only reacts when the request is aborted.
+        global.fetch = jest.fn((url, { signal }) => new Promise((_, reject) => {
+            signal.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+            });
+        }));
+
+        const promise = api.login('a@b.c', 'correct-horse').catch(err => err);
+        await flush();
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+
+        jest.advanceTimersByTime(59000);
+        await flush();
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+
+        jest.advanceTimersByTime(1000); // 60 s: the attempt is abandoned
+        await flush();
+        jest.advanceTimersByTime(3000); // pause before the next attempt
+        await flush();
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+
+        jest.advanceTimersByTime(12000); // the 75 s sign-in budget is spent
+        await flush();
+
+        await expect(promise).resolves.toMatchObject({
+            name: 'ApiError',
+            message: expect.stringMatching(/timed out/)
+        });
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    test('a read is retried once after a dropped connection', async () => {
+        global.fetch = jest.fn()
+            .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+            .mockResolvedValueOnce(jsonResponse([]));
+
+        const promise = api.getComplaints();
+        await flush();
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+
+        jest.advanceTimersByTime(3000);
+        await flush();
+
+        await expect(promise).resolves.toEqual([]);
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    test('a write is never repeated', async () => {
+        global.fetch = jest.fn(() => jsonResponse({ message: 'Bad gateway' }, 502));
+
+        await expect(api.createComplaint({ description: 'x' })).rejects.toMatchObject({ status: 502 });
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('a wrong password is not retried', async () => {
+        global.fetch = jest.fn(() => jsonResponse({ message: 'Invalid email or password' }, 401));
+
+        await expect(api.login('a@b.c', 'wrong')).rejects.toThrow('Invalid email or password');
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('nothing is retried while the browser is offline', async () => {
+        Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => false });
+        global.fetch = jest.fn(() => Promise.reject(new TypeError('Failed to fetch')));
+
+        try {
+            await expect(api.getComplaints()).rejects.toThrow('Cannot reach the server');
+            expect(global.fetch).toHaveBeenCalledTimes(1);
+        } finally {
+            delete window.navigator.onLine;
+        }
     });
 });

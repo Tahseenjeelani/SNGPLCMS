@@ -1,8 +1,9 @@
 // src/components/Auth/Login.jsx
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { FaSignInAlt, FaTools } from 'react-icons/fa';
 import { useAuth } from '../../context/AuthContext';
+import { api } from '../../services/api';
 
 const Login = () => {
     const { login } = useAuth();
@@ -13,6 +14,13 @@ const Login = () => {
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
     const [submitting, setSubmitting] = useState(false);
+
+    // A hosted backend can be asleep. Touching it as soon as the sign-in page
+    // opens lets it start up while the credentials are being typed. Failures
+    // are ignored: sign-in reports whatever is really wrong.
+    useEffect(() => {
+        api.health().catch(() => {});
+    }, []);
 
     const handleSubmit = async (event) => {
         event.preventDefault();

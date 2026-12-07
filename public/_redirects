@@ -1,0 +1,5 @@
+# Netlify (and other static hosts that read this file): the app is a
+# single-page application, so every path must return index.html and let the
+# React router decide what to show. Without this, refreshing the browser on
+# /login, /dashboard or /stock answers with a 404.
+/*    /index.html   200

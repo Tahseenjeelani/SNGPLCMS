@@ -17,7 +17,10 @@ export function AuthProvider({ children }) {
         }
         api.getMe()
             .then(res => { if (!cancelled) setUser(res.user); })
-            .catch(() => { tokenStore.clear(); })
+            // A rejected token has already been cleared by the API layer. Any
+            // other failure (the server is restarting, the connection dropped)
+            // keeps the token so the next load can restore the session.
+            .catch(err => { if (err.status === 401) tokenStore.clear(); })
             .finally(() => { if (!cancelled) setLoading(false); });
         return () => { cancelled = true; };
     }, []);

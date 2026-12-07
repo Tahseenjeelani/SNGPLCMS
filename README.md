@@ -234,7 +234,11 @@ Complaint IDs contain slashes; URL-encode them in paths
 - **Frontend** – build with `npm run build` and serve `build/` as a static
   site (Netlify, Vercel, …). Set `REACT_APP_API_URL` to the backend's URL when
   the API is on another origin, and add the frontend's origin to the backend's
-  `CORS_ORIGIN`.
+  `CORS_ORIGIN`. `public/_redirects` makes Netlify serve `index.html` for
+  every path, so refreshing the browser on `/stock` does not return a 404.
+  The sign-in page pings `/api/health` as soon as it opens and sign-in keeps
+  trying for up to 75 seconds, so a backend that sleeps when idle still lets
+  you in on the first attempt.
 
 ---
 

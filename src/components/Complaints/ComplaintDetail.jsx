@@ -1,116 +1,26 @@
 // src/components/Complaints/ComplaintDetail.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
 import { FaArrowLeft, FaEdit, FaEye, FaBoxOpen, FaShoppingCart, FaRecycle, FaCheckCircle, FaClock } from 'react-icons/fa';
 import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { formatDate } from '../../utils/format';
+
+const EMPTY_LINKS = { issues: [], purchases: [], scraps: [] };
 
 const ComplaintDetail = () => {
     const navigate = useNavigate();
     const { id } = useParams();
-    const [complaint, setComplaint] = useState(null);
-    const [linkedEntries, setLinkedEntries] = useState({ issues: [], purchases: [], scraps: [] });
-    const [loading, setLoading] = useState(true);
     const [activeTab, setActiveTab] = useState('issues');
 
-    useEffect(() => {
-        loadComplaintData();
-    }, [id]);
-
-    const loadComplaintData = async () => {
-        setLoading(true);
-        let foundComplaint = null;
-
-        // Try API
-        try {
-            foundComplaint = await api.getComplaint(id);
-        } catch (_) {}
-
-        // Fallback to localStorage
-        if (!foundComplaint || foundComplaint.error) {
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData'));
-                foundComplaint = (data?.complaints || []).find(c => c.id === id) || null;
-            } catch (e) {
-                console.error('Error reading from localStorage:', e);
-            }
-        }
-
-        setComplaint(foundComplaint);
-
-        // Load linked entries
-        await loadLinkedEntries(id);
-        setLoading(false);
-    };
-
-    const loadLinkedEntries = async (complaintId) => {
-        // Try API first
-        try {
-            const data = await api.getComplaintLinks(complaintId);
-            if (data && (data.issues || data.purchases || data.scraps)) {
-                setLinkedEntries({
-                    issues: data.issues || [],
-                    purchases: data.purchases || [],
-                    scraps: data.scraps || []
-                });
-                return;
-            }
-        } catch (_) {}
-
-        // Fallback to localStorage
-        try {
-            const localData = JSON.parse(localStorage.getItem('snglData')) || {};
-
-            const issues = (localData.issues || []).filter(
-                i => i.sourceDocType === 'COMPLAINT' && i.sourceReference === complaintId
-            ).map(i => ({
-                irNo: i.irNo,
-                itemName: i.itemName,
-                quantity: i.quantity,
-                unit: i.unit,
-                issuedTo: i.issuedTo,
-                issueDate: i.issueDate,
-                tradeSection: i.tradeSection
-            }));
-
-            const purchases = (localData.purchases || []).filter(
-                p => p.sourceDocType === 'COMPLAINT' && p.sourceReference === complaintId
-            ).map(p => ({
-                cpNo: p.cpNo,
-                items: (p.items || []).map(i => i.itemName),
-                totalAmount: p.totalAmount,
-                purchasedBy: p.purchasedBy,
-                purchaseDate: p.purchaseDate,
-                isStoreStockItem: p.isStoreStockItem
-            }));
-
-            const scraps = (localData.scraps || []).filter(
-                s => s.sourceDocType === 'COMPLAINT' && s.sourceReference === complaintId
-            ).map(s => ({
-                srNo: s.srNo,
-                itemName: s.itemName,
-                quantity: s.quantity,
-                unit: s.unit,
-                returnedBy: s.returnedBy,
-                date: s.date,
-                tradeSection: s.tradeSection
-            }));
-
-            setLinkedEntries({ issues, purchases, scraps });
-        } catch (err) {
-            console.error('Error loading linked entries from localStorage:', err);
-        }
-    };
-
-    const formatDate = (d) => {
-        if (!d) return '—';
-        try { return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); }
-        catch { return d; }
-    };
+    const { data: complaint, loading, error } = useApiResource(() => api.getComplaint(id), [id]);
+    const { data: links, loading: linksLoading, error: linksError } = useApiResource(() => api.getComplaintLinks(id), [id]);
+    const linkedEntries = links || EMPTY_LINKS;
 
     if (loading) {
         return (
             <div className="page-container">
-                <div className="loading-state" style={{ textAlign: 'center', padding: '60px', color: '#6b7280' }}>
+                <div className="loading-state">
                     <div style={{ fontSize: '2rem', marginBottom: '12px' }}>⏳</div>
                     <p>Loading complaint details...</p>
                 </div>
@@ -118,13 +28,15 @@ const ComplaintDetail = () => {
         );
     }
 
-    if (!complaint) {
+    if (error || !complaint) {
         return (
             <div className="page-container">
-                <div className="card" style={{ textAlign: 'center', padding: '40px' }}>
+                <div className="card text-center" style={{ padding: '40px' }}>
                     <h2>Complaint Not Found</h2>
-                    <p style={{ color: '#6b7280', margin: '16px 0' }}>No complaint found with ID "{id}".</p>
-                    <button onClick={() => navigate('/complaints')} className="btn btn-primary">
+                    <p style={{ color: '#6b7280', margin: '16px 0' }}>
+                        {error || `No complaint found with ID "${id}".`}
+                    </p>
+                    <button type="button" onClick={() => navigate('/complaints')} className="btn btn-primary">
                         <FaArrowLeft /> Back to Complaints
                     </button>
                 </div>
@@ -154,10 +66,11 @@ const ComplaintDetail = () => {
                     </span>
                 </div>
                 <div className="page-actions">
-                    <button onClick={() => navigate('/complaints')} className="btn btn-outline">
+                    <button type="button" onClick={() => navigate('/complaints')} className="btn btn-outline">
                         <FaArrowLeft /> Back
                     </button>
-                    <Link to={`/complaints/edit/${complaint.id}`} className="btn btn-primary">
+                    {/* Complaint IDs contain slashes and must be URL-encoded. */}
+                    <Link to={`/complaints/edit/${encodeURIComponent(complaint.id)}`} className="btn btn-primary">
                         <FaEdit /> Edit
                     </Link>
                 </div>
@@ -223,10 +136,14 @@ const ComplaintDetail = () => {
                     All Issue, Cash Purchase, and Scrap entries that reference this complaint.
                 </p>
 
+                {linksError && <div className="alert alert-danger">{linksError}</div>}
+                {linksLoading && <p style={{ color: '#6b7280' }}>Loading linked entries...</p>}
+
                 {/* Summary Cards */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px', marginBottom: '24px' }}>
                     {tabs.map(tab => (
                         <button
+                            type="button"
                             key={tab.key}
                             onClick={() => setActiveTab(tab.key)}
                             style={{
@@ -253,7 +170,7 @@ const ComplaintDetail = () => {
                 {activeTab === 'issues' && (
                     linkedEntries.issues.length > 0 ? (
                         <div className="table-responsive">
-                            <table className="table">
+                            <table>
                                 <thead>
                                     <tr>
                                         <th>IR #</th>
@@ -281,7 +198,7 @@ const ComplaintDetail = () => {
                                                 </span>
                                             </td>
                                             <td>
-                                                <Link to={`/issues/view/${issue.irNo}`} className="btn btn-outline btn-sm">
+                                                <Link to={`/issues/view/${encodeURIComponent(issue.irNo)}`} className="btn btn-outline btn-sm">
                                                     <FaEye /> View
                                                 </Link>
                                             </td>
@@ -299,7 +216,7 @@ const ComplaintDetail = () => {
                 {activeTab === 'purchases' && (
                     linkedEntries.purchases.length > 0 ? (
                         <div className="table-responsive">
-                            <table className="table">
+                            <table>
                                 <thead>
                                     <tr>
                                         <th>CP #</th>
@@ -325,7 +242,7 @@ const ComplaintDetail = () => {
                                                 </span>
                                             </td>
                                             <td>
-                                                <Link to={`/purchases/view/${purchase.cpNo}`} className="btn btn-outline btn-sm">
+                                                <Link to={`/purchases/view/${encodeURIComponent(purchase.cpNo)}`} className="btn btn-outline btn-sm">
                                                     <FaEye /> View
                                                 </Link>
                                             </td>
@@ -343,7 +260,7 @@ const ComplaintDetail = () => {
                 {activeTab === 'scraps' && (
                     linkedEntries.scraps.length > 0 ? (
                         <div className="table-responsive">
-                            <table className="table">
+                            <table>
                                 <thead>
                                     <tr>
                                         <th>SR #</th>
@@ -357,8 +274,8 @@ const ComplaintDetail = () => {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {linkedEntries.scraps.map(scrap => (
-                                        <tr key={scrap.srNo}>
+                                    {linkedEntries.scraps.map((scrap, index) => (
+                                        <tr key={`${scrap.srNo}-${index}`}>
                                             <td><strong>{scrap.srNo}</strong></td>
                                             <td>{scrap.itemName}</td>
                                             <td>{scrap.quantity}</td>
@@ -371,7 +288,7 @@ const ComplaintDetail = () => {
                                                 </span>
                                             </td>
                                             <td>
-                                                <Link to={`/scraps/view/${scrap.srNo}`} className="btn btn-outline btn-sm">
+                                                <Link to={`/scraps/view/${encodeURIComponent(scrap.srNo)}`} className="btn btn-outline btn-sm">
                                                     <FaEye /> View
                                                 </Link>
                                             </td>

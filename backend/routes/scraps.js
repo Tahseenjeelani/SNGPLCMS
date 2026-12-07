@@ -3,151 +3,184 @@ const express = require('express');
 const router = express.Router();
 const Scrap = require('../models/Scrap');
 const Counter = require('../models/Counter');
+const { TRADE_SECTIONS, UNITS, SOURCE_DOC_TYPES, ROLES } = require('../constants');
+const { AppError, asyncHandler } = require('../utils/errors');
+const { validateObject, queryString, MAX_SAFE_QUANTITY } = require('../utils/validate');
+const { nextSequence, formatDocNo } = require('../utils/counters');
+const { normalizeSourceReference } = require('../utils/sourceDocs');
+const { requireRole } = require('../middleware/auth');
+const { assertComplaintReferences } = require('../services/complaintRefs');
 
-// Get all scraps (optionally filter by sourceReference)
-router.get('/', async (req, res) => {
-    try {
-        const filter = {};
-        if (req.query.sourceRef) {
-            filter.sourceReference = req.query.sourceRef;
-            filter.sourceDocType = 'COMPLAINT';
-        }
-        const scraps = await Scrap.find(filter).sort({ createdAt: -1 });
-        res.json(scraps);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
+const ACTIVE = { isActive: { $ne: false } };
+
+const itemSchema = {
+    tradeSection: { type: 'enum', values: TRADE_SECTIONS },
+    itemId: { type: 'string', maxLength: 300, default: '' },
+    itemName: { type: 'string', required: true, maxLength: 200 },
+    quantity: { type: 'number', required: true, positive: true, max: MAX_SAFE_QUANTITY },
+    unit: { type: 'enum', values: UNITS, required: true },
+    sourceDocType: { type: 'enum', values: SOURCE_DOC_TYPES },
+    sourceReference: { type: 'string', maxLength: 100, default: '' },
+    description: { type: 'string', maxLength: 2000, default: '' }
+};
+
+const bodySchema = {
+    date: { type: 'date', required: true },
+    location: { type: 'string', maxLength: 300, default: '' },
+    returnedBy: { type: 'string', required: true, maxLength: 200 },
+    sourceOfShifting: { type: 'string', maxLength: 300, default: '' },
+    receivedBy: { type: 'string', maxLength: 200, default: 'Store Keeper' },
+    description: { type: 'string', maxLength: 2000, default: '' },
+    // Header-level fallbacks for clients that do not send per-item values.
+    tradeSection: { type: 'enum', values: TRADE_SECTIONS },
+    sourceDocType: { type: 'enum', values: SOURCE_DOC_TYPES },
+    sourceReference: { type: 'string', maxLength: 100, default: '' },
+    remarks: { type: 'string', maxLength: 2000, default: '' },
+    items: { type: 'array', required: true, minLength: 1, maxLength: 200, itemSchema }
+};
+
+function buildScrap(data) {
+    const complaintRefs = [];
+
+    const items = data.items.map((item, index) => {
+        const tradeSection = item.tradeSection || data.tradeSection;
+        if (!tradeSection) throw new AppError(`items[${index}].tradeSection is required`, 400);
+
+        const hasOwnSource = !!item.sourceDocType;
+        const sourceDocType = hasOwnSource ? item.sourceDocType : data.sourceDocType;
+        if (!sourceDocType) throw new AppError(`items[${index}].sourceDocType is required`, 400);
+
+        const rawReference = hasOwnSource ? item.sourceReference : (item.sourceReference || data.sourceReference);
+        const sourceReference = normalizeSourceReference(sourceDocType, rawReference);
+        if (sourceDocType === 'COMPLAINT') complaintRefs.push(sourceReference);
+
+        return {
+            tradeSection,
+            itemId: item.itemId,
+            itemName: item.itemName,
+            quantity: item.quantity,
+            unit: item.unit,
+            sourceDocType,
+            sourceReference,
+            description: item.description
+        };
+    });
+
+    const first = items[0];
+    const scrap = {
+        date: data.date,
+        location: data.location,
+        returnedBy: data.returnedBy,
+        sourceOfShifting: data.sourceOfShifting,
+        receivedBy: data.receivedBy,
+        description: data.description,
+        remarks: data.remarks,
+        items,
+        // Legacy mirrors of the first line; readers should use `items`.
+        tradeSection: data.tradeSection || first.tradeSection,
+        itemId: first.itemId,
+        itemName: first.itemName,
+        quantity: first.quantity,
+        unit: first.unit,
+        sourceDocType: data.sourceDocType || first.sourceDocType,
+        sourceReference: data.sourceReference || first.sourceReference
+    };
+
+    return { scrap, complaintRefs };
+}
+
+function existingComplaintRefs(scrap) {
+    const refs = new Set();
+    if (scrap.sourceDocType === 'COMPLAINT' && scrap.sourceReference) refs.add(scrap.sourceReference);
+    for (const item of scrap.items || []) {
+        if (item.sourceDocType === 'COMPLAINT' && item.sourceReference) refs.add(item.sourceReference);
     }
-});
+    return refs;
+}
+
+// Get all scraps (optionally filter by complaint reference)
+router.get('/', asyncHandler(async (req, res) => {
+    const filter = { ...ACTIVE };
+    const sourceRef = queryString(req, 'sourceRef');
+    if (sourceRef !== undefined) {
+        filter.sourceReference = sourceRef;
+        filter.sourceDocType = 'COMPLAINT';
+    }
+    const scraps = await Scrap.find(filter).sort({ createdAt: -1 }).lean();
+    res.json(scraps);
+}));
 
 // Get single scrap
-router.get('/:id', async (req, res) => {
-    try {
-        const scrap = await Scrap.findOne({ srNo: req.params.id });
-        if (!scrap) {
-            return res.status(404).json({ message: 'Scrap not found' });
-        }
-        res.json(scrap);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-});
+router.get('/:id', asyncHandler(async (req, res) => {
+    const scrap = await Scrap.findOne({ srNo: req.params.id, ...ACTIVE }).lean();
+    if (!scrap) throw new AppError('Scrap not found', 404);
+    res.json(scrap);
+}));
 
 // Create scrap
-router.post('/', async (req, res) => {
-    try {
-        let counter = await Counter.findById('scrap');
-        if (!counter) {
-            counter = new Counter({ _id: 'scrap', seq: 0 });
-        }
-        counter.seq += 1;
-        await counter.save();
+router.post('/', asyncHandler(async (req, res) => {
+    const { scrap, complaintRefs } = buildScrap(validateObject(req.body, bodySchema));
+    await assertComplaintReferences(complaintRefs);
 
-        const srNo = `SR-${String(counter.seq).padStart(3, '0')}`;
-        const now = new Date();
+    const seq = await nextSequence(Counter, 'scrap');
+    const now = new Date();
 
-        const items = (req.body.items || []).map(item => ({
-            tradeSection: item.tradeSection || req.body.tradeSection || 'MASONRY',
-            itemId: item.itemId || '',
-            itemName: item.itemName,
-            quantity: Number(item.quantity) || 0,
-            unit: item.unit || 'Pieces',
-            sourceDocType: item.sourceDocType || req.body.sourceDocType || 'ROUTINE_WORK',
-            sourceReference: (item.sourceDocType || req.body.sourceDocType) === 'ROUTINE_WORK' ? '' : (item.sourceReference || req.body.sourceReference || '').trim(),
-            description: item.description || ''
-        }));
+    const doc = new Scrap({
+        ...scrap,
+        srNo: formatDocNo('SR-', seq),
+        createdBy: req.user.name,
+        createdAt: now,
+        modifiedBy: req.user.name,
+        modifiedAt: now
+    });
 
-        const firstItem = items[0] || {};
-
-        const scrap = new Scrap({
-            srNo,
-            date: req.body.date || now,
-            location: req.body.location || '',
-            returnedBy: req.body.returnedBy,
-            sourceOfShifting: req.body.sourceOfShifting || '',
-            tradeSection: req.body.tradeSection || firstItem.tradeSection || 'MASONRY',
-            itemId: req.body.itemId || firstItem.itemId || '',
-            itemName: req.body.itemName || firstItem.itemName || '',
-            quantity: req.body.quantity || firstItem.quantity || 0,
-            unit: req.body.unit || firstItem.unit || 'Pieces',
-            items,
-            description: req.body.description || '',
-            receivedBy: req.body.receivedBy || 'Store Keeper',
-            sourceDocType: req.body.sourceDocType || firstItem.sourceDocType || 'ROUTINE_WORK',
-            sourceReference: req.body.sourceReference || firstItem.sourceReference || '',
-            remarks: req.body.remarks || '',
-            createdBy: 'Admin',
-            createdAt: now,
-            modifiedBy: 'Admin',
-            modifiedAt: now,
-            isActive: true
-        });
-
-        await scrap.save();
-        res.status(201).json(scrap);
-    } catch (error) {
-        res.status(400).json({ message: error.message });
-    }
-});
+    await doc.save();
+    res.status(201).json(doc);
+}));
 
 // Update scrap
-router.put('/:id', async (req, res) => {
-    try {
-        const scrap = await Scrap.findOne({ srNo: req.params.id });
-        if (!scrap) {
-            return res.status(404).json({ message: 'Scrap not found' });
-        }
+router.put('/:id', asyncHandler(async (req, res) => {
+    const doc = await Scrap.findOne({ srNo: req.params.id, ...ACTIVE });
+    if (!doc) throw new AppError('Scrap not found', 404);
 
-        const items = req.body.items ? req.body.items.map(item => ({
-            tradeSection: item.tradeSection || req.body.tradeSection || 'MASONRY',
-            itemId: item.itemId || '',
-            itemName: item.itemName,
-            quantity: Number(item.quantity) || 0,
-            unit: item.unit || 'Pieces',
-            sourceDocType: item.sourceDocType || 'ROUTINE_WORK',
-            sourceReference: item.sourceDocType === 'ROUTINE_WORK' ? '' : (item.sourceReference || '').trim(),
-            description: item.description || ''
-        })) : scrap.items;
+    const { scrap, complaintRefs } = buildScrap(validateObject(req.body, bodySchema));
+    const known = existingComplaintRefs(doc);
+    await assertComplaintReferences(complaintRefs.filter(ref => !known.has(ref)));
 
-        const firstItem = items[0] || {};
+    Object.assign(doc, scrap, { modifiedBy: req.user.name, modifiedAt: new Date() });
 
-        Object.assign(scrap, {
-            date: req.body.date || scrap.date,
-            location: req.body.location !== undefined ? req.body.location : scrap.location,
-            returnedBy: req.body.returnedBy || scrap.returnedBy,
-            sourceOfShifting: req.body.sourceOfShifting !== undefined ? req.body.sourceOfShifting : scrap.sourceOfShifting,
-            tradeSection: req.body.tradeSection || firstItem.tradeSection || scrap.tradeSection,
-            itemId: req.body.itemId || firstItem.itemId || scrap.itemId,
-            itemName: req.body.itemName || firstItem.itemName || scrap.itemName,
-            quantity: req.body.quantity || firstItem.quantity || scrap.quantity,
-            unit: req.body.unit || firstItem.unit || scrap.unit,
-            items,
-            description: req.body.description !== undefined ? req.body.description : scrap.description,
-            receivedBy: req.body.receivedBy || scrap.receivedBy,
-            sourceDocType: req.body.sourceDocType || firstItem.sourceDocType || scrap.sourceDocType,
-            sourceReference: req.body.sourceReference !== undefined ? req.body.sourceReference : scrap.sourceReference,
-            remarks: req.body.remarks !== undefined ? req.body.remarks : scrap.remarks,
-            modifiedBy: 'Admin',
-            modifiedAt: new Date()
-        });
+    await doc.save();
+    res.json(doc);
+}));
 
-        await scrap.save();
-        res.json(scrap);
-    } catch (error) {
-        res.status(400).json({ message: error.message });
-    }
-});
+// Delete scrap (soft)
+router.delete('/:id', requireRole(ROLES.ADMIN), asyncHandler(async (req, res) => {
+    const doc = await Scrap.findOne({ srNo: req.params.id, ...ACTIVE });
+    if (!doc) throw new AppError('Scrap not found', 404);
 
-// Delete scrap
-router.delete('/:id', async (req, res) => {
-    try {
-        const scrap = await Scrap.findOneAndDelete({ srNo: req.params.id });
-        if (!scrap) {
-            return res.status(404).json({ message: 'Scrap not found' });
-        }
-        res.json({ message: 'Scrap deleted' });
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-});
+    doc.isActive = false;
+    doc.deletedAt = new Date();
+    doc.deletedBy = req.user.name;
+    doc.modifiedBy = req.user.name;
+    doc.modifiedAt = new Date();
+    await doc.save();
+
+    res.json({ message: 'Scrap deleted' });
+}));
+
+// Restore a soft-deleted scrap
+router.post('/:id/restore', requireRole(ROLES.ADMIN), asyncHandler(async (req, res) => {
+    const doc = await Scrap.findOne({ srNo: req.params.id, isActive: false });
+    if (!doc) throw new AppError('Deleted scrap not found', 404);
+
+    doc.isActive = true;
+    doc.deletedAt = undefined;
+    doc.deletedBy = undefined;
+    doc.modifiedBy = req.user.name;
+    doc.modifiedAt = new Date();
+    await doc.save();
+
+    res.json(doc);
+}));
 
 module.exports = router;

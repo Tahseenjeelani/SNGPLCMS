@@ -1,16 +1,16 @@
 // src/components/Layout/Layout.jsx
-import React, { useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Outlet, useLocation } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import Header from './Header';
 import './Layout.css';
 
-function Layout({ children }) {
+function Layout() {
     const [sidebarOpen, setSidebarOpen] = useState(false);
     const location = useLocation();
     const isDashboard = location.pathname === '/dashboard' || location.pathname === '/';
 
-    React.useEffect(() => {
+    useEffect(() => {
         setSidebarOpen(false);
     }, [location.pathname]);
 
@@ -18,9 +18,9 @@ function Layout({ children }) {
         <div className={`layout ${isDashboard ? 'no-sidebar' : ''}`}>
             {!isDashboard && <Sidebar isOpen={sidebarOpen} setIsOpen={setSidebarOpen} />}
             <div className={`main-content ${isDashboard ? 'full-width' : (sidebarOpen ? 'sidebar-open' : 'sidebar-closed')}`}>
-                <Header toggleSidebar={() => setSidebarOpen(!sidebarOpen)} />
+                <Header />
                 <main className="content">
-                    {children}
+                    <Outlet />
                 </main>
             </div>
         </div>

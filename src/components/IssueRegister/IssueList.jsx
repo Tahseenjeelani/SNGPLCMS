@@ -1,51 +1,25 @@
 // src/components/IssueRegister/IssueList.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { FaPlus, FaEdit, FaEye, FaTrash, FaSearch, FaSync } from 'react-icons/fa';
-import { TRADE_SECTIONS, getTradeSectionLabel, getTradeSectionColor } from '../../data/preDefinedLists';
+import { TRADE_SECTIONS } from '../../data/preDefinedLists';
 import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { useAuth } from '../../context/AuthContext';
+import { formatDate } from '../../utils/format';
+import { issuedQuantityOf, returnQuantityOf } from '../../utils/registerFields';
 
 const IssueList = () => {
-    const [issues, setIssues] = useState([]);
-    const [filteredIssues, setFilteredIssues] = useState([]);
+    const { user } = useAuth();
+    const { data, loading, error, reload } = useApiResource(() => api.getIssues(), []);
+    const issues = useMemo(() => data || [], [data]);
+
     const [searchTerm, setSearchTerm] = useState('');
     const [activeTradeTab, setActiveTradeTab] = useState('ALL');
-    const [loading, setLoading] = useState(true);
+    const [actionError, setActionError] = useState('');
 
-    useEffect(() => {
-        loadIssues();
-    }, []);
-
-    useEffect(() => {
-        filterIssues();
-    }, [issues, searchTerm, activeTradeTab]);
-
-    const loadIssues = async () => {
-        setLoading(true);
-        try {
-            const data = await api.getIssues();
-            if (Array.isArray(data)) {
-                setIssues(data);
-                setFilteredIssues(data);
-                setLoading(false);
-                return;
-            }
-        } catch (_) {}
-
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData')) || {};
-            const list = data.issues || [];
-            setIssues(list);
-            setFilteredIssues(list);
-        } catch (error) {
-            console.error('Error loading issues:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const filterIssues = () => {
-        let filtered = [...issues];
+    const filteredIssues = useMemo(() => {
+        let filtered = issues;
 
         if (searchTerm.trim()) {
             const term = searchTerm.toLowerCase();
@@ -65,32 +39,21 @@ const IssueList = () => {
             filtered = filtered.filter(i => i.tradeSection === activeTradeTab);
         }
 
-        setFilteredIssues(filtered);
-    };
+        return filtered;
+    }, [issues, searchTerm, activeTradeTab]);
 
     const handleDelete = async (irNo) => {
-        if (window.confirm('Are you sure you want to delete this issue entry?')) {
-            try {
-                await api.deleteIssue(irNo);
-            } catch (_) {}
-
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData')) || {};
-                data.issues = (data.issues || []).filter(i => i.irNo !== irNo);
-                localStorage.setItem('snglData', JSON.stringify(data));
-                loadIssues();
-            } catch (error) {
-                console.error('Error deleting issue:', error);
-                alert('Error deleting issue');
-            }
+        if (!window.confirm('Delete this issue entry? The stock balance will be restored.')) return;
+        setActionError('');
+        try {
+            await api.deleteIssue(irNo);
+            reload();
+        } catch (err) {
+            setActionError(err.message || 'Could not delete the issue entry.');
         }
     };
 
-    const formatDate = (d) => {
-        if (!d) return '—';
-        try { return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); }
-        catch { return d; }
-    };
+    const canDelete = user?.role === 'admin';
 
     const renderIssueTable = (items, tradeLabel, tradeColor) => (
         <div style={{ marginBottom: '28px', background: '#fff', borderRadius: '10px', boxShadow: '0 1px 3px rgba(0,0,0,0.05)', overflow: 'hidden', border: '1px solid #e5e7eb' }}>
@@ -122,8 +85,8 @@ const IssueList = () => {
                             </tr>
                         ) : (
                             items.map((issue) => {
-                                const issuedQty = issue.issuedQuantity !== undefined ? issue.issuedQuantity : (issue.isSiteReturn ? 0 : issue.quantity);
-                                const returnQty = issue.returnQuantity !== undefined ? issue.returnQuantity : (issue.isSiteReturn ? issue.quantity : 0);
+                                const issuedQty = issuedQuantityOf(issue);
+                                const returnQty = returnQuantityOf(issue);
                                 return (
                                     <tr key={issue.irNo}>
                                         <td><strong>{issue.irNo}</strong></td>
@@ -161,15 +124,17 @@ const IssueList = () => {
                                         </td>
                                         <td style={{ textAlign: 'center' }}>
                                             <div className="action-buttons" style={{ justifyContent: 'center' }}>
-                                                <Link to={`/issues/view/${issue.irNo}`} className="btn btn-outline btn-sm" title="View">
+                                                <Link to={`/issues/view/${encodeURIComponent(issue.irNo)}`} className="btn btn-outline btn-sm" title="View">
                                                     <FaEye />
                                                 </Link>
-                                                <Link to={`/issues/edit/${issue.irNo}`} className="btn btn-outline btn-sm" title="Edit">
+                                                <Link to={`/issues/edit/${encodeURIComponent(issue.irNo)}`} className="btn btn-outline btn-sm" title="Edit">
                                                     <FaEdit />
                                                 </Link>
-                                                <button onClick={() => handleDelete(issue.irNo)} className="btn btn-danger btn-sm" title="Delete">
-                                                    <FaTrash />
-                                                </button>
+                                                {canDelete && (
+                                                    <button type="button" onClick={() => handleDelete(issue.irNo)} className="btn btn-danger btn-sm" title="Delete">
+                                                        <FaTrash />
+                                                    </button>
+                                                )}
                                             </div>
                                         </td>
                                     </tr>
@@ -199,15 +164,26 @@ const IssueList = () => {
                     <Link to="/issues/new" className="btn btn-primary">
                         <FaPlus /> New Issue
                     </Link>
-                    <button onClick={loadIssues} className="btn btn-outline">
+                    <button type="button" onClick={reload} className="btn btn-outline">
                         <FaSync /> Refresh
                     </button>
                 </div>
             </div>
 
+            {error && (
+                <div className="alert alert-danger">
+                    {error}{' '}
+                    <button type="button" className="btn btn-outline btn-sm" onClick={reload} style={{ marginLeft: '12px' }}>
+                        Retry
+                    </button>
+                </div>
+            )}
+            {actionError && <div className="alert alert-danger">{actionError}</div>}
+
             {/* Trade Section Tabs (Store Stock Register Style) */}
             <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap', borderBottom: '2px solid #e5e7eb', paddingBottom: '10px' }}>
                 <button
+                    type="button"
                     onClick={() => setActiveTradeTab('ALL')}
                     className={`btn ${activeTradeTab === 'ALL' ? 'btn-primary' : 'btn-outline'}`}
                     style={{ borderRadius: '20px', padding: '8px 18px', fontSize: '0.875rem' }}
@@ -218,6 +194,7 @@ const IssueList = () => {
                     const count = issues.filter(i => i.tradeSection === ts.value).length;
                     return (
                         <button
+                            type="button"
                             key={ts.value}
                             onClick={() => setActiveTradeTab(ts.value)}
                             className={`btn ${activeTradeTab === ts.value ? 'btn-primary' : 'btn-outline'}`}
@@ -251,14 +228,15 @@ const IssueList = () => {
 
             {/* Split summary table into 4 sections by Trade Section */}
             {activeTradeTab === 'ALL' ? (
-                TRADE_SECTIONS.map(ts => {
-                    const sectionItems = filteredIssues.filter(i => (i.tradeSection || 'MASONRY') === ts.value);
-                    return (
-                        <React.Fragment key={ts.value}>
-                            {renderIssueTable(sectionItems, ts.label, ts.color)}
-                        </React.Fragment>
-                    );
-                })
+                TRADE_SECTIONS.map(ts => (
+                    <React.Fragment key={ts.value}>
+                        {renderIssueTable(
+                            filteredIssues.filter(i => (i.tradeSection || 'MASONRY') === ts.value),
+                            ts.label,
+                            ts.color
+                        )}
+                    </React.Fragment>
+                ))
             ) : (
                 (() => {
                     const ts = TRADE_SECTIONS.find(t => t.value === activeTradeTab);

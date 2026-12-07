@@ -1,51 +1,30 @@
 // src/components/ScrapReturn/ScrapDetail.jsx
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
-import { FaArrowLeft, FaEdit, FaLock } from 'react-icons/fa';
-import { getTradeSectionLabel, getTradeSectionColor } from '../../data/preDefinedLists';
+import { FaArrowLeft, FaEdit } from 'react-icons/fa';
+import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { formatDate } from '../../utils/format';
+import { scrapLines } from '../../utils/registerFields';
 
 const ScrapDetail = () => {
     const navigate = useNavigate();
     const { id } = useParams();
-    const [scrap, setScrap] = useState(null);
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        loadScrap();
-    }, [id]);
-
-    const loadScrap = async () => {
-        setLoading(true);
-        let found = null;
-        try {
-            found = await api.getScrap(id);
-        } catch (_) {}
-
-        if (!found || !found.srNo) {
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData'));
-                if (data && data.scraps) {
-                    found = data.scraps.find(s => s.srNo === id);
-                }
-            } catch (error) {
-                console.error('Error loading scrap:', error);
-            }
-        }
-        setScrap(found || null);
-        setLoading(false);
-    };
+    const { data: scrap, loading, error } = useApiResource(() => api.getScrap(id), [id]);
 
     if (loading) {
         return <div className="loading">Loading scrap return details...</div>;
     }
 
-    if (!scrap) {
+    if (error || !scrap) {
         return (
             <div className="page-container">
                 <div className="card text-center" style={{ padding: '40px' }}>
                     <h2>Scrap Record Not Found</h2>
-                    <p style={{ margin: '16px 0', color: '#6b7280' }}>Scrap return number "{id}" could not be found.</p>
-                    <button onClick={() => navigate('/scraps')} className="btn btn-primary">
+                    <p style={{ margin: '16px 0', color: '#6b7280' }}>
+                        {error || `Scrap return number "${id}" could not be found.`}
+                    </p>
+                    <button type="button" onClick={() => navigate('/scraps')} className="btn btn-primary">
                         <FaArrowLeft /> Back to Scrap Returns
                     </button>
                 </div>
@@ -53,29 +32,22 @@ const ScrapDetail = () => {
         );
     }
 
-    const items = (scrap.items && scrap.items.length > 0) ? scrap.items : [{
-        tradeSection: scrap.tradeSection || 'MASONRY',
-        itemName: scrap.itemName || '',
-        quantity: scrap.quantity || 1,
-        unit: scrap.unit || 'Pieces',
-        sourceDocType: scrap.sourceDocType || 'COMPLAINT',
-        sourceReference: scrap.sourceReference || ''
-    }];
+    const items = scrapLines(scrap);
 
     return (
         <div className="page-container">
             <div className="page-header">
                 <div>
                     <h1 className="page-title">Scrap Return: {scrap.srNo}</h1>
-                    <span className="badge badge-secondary" style={{ marginTop: '8px', color: getTradeSectionColor(scrap.tradeSection) }}>
-                        {getTradeSectionLabel(scrap.tradeSection)}
+                    <span className="badge badge-secondary" style={{ marginTop: '8px' }}>
+                        {items.length} item line(s)
                     </span>
                 </div>
                 <div className="page-actions">
-                    <button onClick={() => navigate('/scraps')} className="btn btn-outline">
+                    <button type="button" onClick={() => navigate('/scraps')} className="btn btn-outline">
                         <FaArrowLeft /> Back
                     </button>
-                    <Link to={`/scraps/edit/${scrap.srNo}`} className="btn btn-primary">
+                    <Link to={`/scraps/edit/${encodeURIComponent(scrap.srNo)}`} className="btn btn-primary">
                         <FaEdit /> Edit Scrap
                     </Link>
                 </div>
@@ -92,7 +64,7 @@ const ScrapDetail = () => {
                     </div>
                     <div>
                         <span className="label">Date</span>
-                        <span className="value">{new Date(scrap.date).toLocaleDateString()}</span>
+                        <span className="value">{formatDate(scrap.date)}</span>
                     </div>
                     <div>
                         <span className="label">Location</span>
@@ -140,13 +112,23 @@ const ScrapDetail = () => {
                         <tbody>
                             {items.map((item, idx) => (
                                 <tr key={idx}>
-                                    <td><span className="badge badge-info" style={{ fontSize: '0.7rem' }}>{item.tradeSection || scrap.tradeSection}</span></td>
+                                    <td><span className="badge badge-info" style={{ fontSize: '0.7rem' }}>{item.tradeSection}</span></td>
                                     <td><strong>{item.itemName}</strong></td>
                                     <td style={{ fontWeight: '700', color: '#d97706' }}>{item.quantity} {item.unit}</td>
                                     <td>
                                         <span className="badge badge-secondary" style={{ fontSize: '0.7rem' }}>
-                                            {item.sourceDocType || scrap.sourceDocType}: {item.sourceReference || scrap.sourceReference || 'None'}
-                                        </span>
+                                            {item.sourceDocType || '—'}
+                                        </span>{' '}
+                                        {item.sourceDocType === 'COMPLAINT' && item.sourceReference ? (
+                                            <Link
+                                                to={`/complaints/view/${encodeURIComponent(item.sourceReference)}`}
+                                                style={{ color: '#2563eb', fontWeight: '600', textDecoration: 'underline', fontSize: '0.8rem' }}
+                                            >
+                                                {item.sourceReference}
+                                            </Link>
+                                        ) : (
+                                            <span style={{ fontSize: '0.8rem', color: '#4b5563' }}>{item.sourceReference || 'None'}</span>
+                                        )}
                                     </td>
                                 </tr>
                             ))}

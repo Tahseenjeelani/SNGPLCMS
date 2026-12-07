@@ -1,17 +1,24 @@
 // src/components/ScrapReturn/ScrapList.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { FaPlus, FaEdit, FaEye, FaTrash, FaSearch, FaSync, FaListAlt, FaTable, FaTimes } from 'react-icons/fa';
 import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { useAuth } from '../../context/AuthContext';
+import { formatDate } from '../../utils/format';
+import { scrapLines } from '../../utils/registerFields';
+import { stockKey } from '../../utils/stockKey';
 
 const ScrapList = () => {
-    const [scraps, setScraps] = useState([]);
-    const [loading, setLoading] = useState(true);
+    const { user } = useAuth();
+    const { data, loading, error, reload } = useApiResource(() => api.getScraps(), []);
+    const scraps = useMemo(() => data || [], [data]);
 
     // Filters
     const [startDate, setStartDate] = useState('');
     const [endDate, setEndDate] = useState('');
     const [searchTerm, setSearchTerm] = useState('');
+    const [actionError, setActionError] = useState('');
 
     // View state: 'SUMMARY' (Item Summary Table) vs 'ALL_ENTRIES' (Full Register List)
     const [viewMode, setViewMode] = useState('SUMMARY');
@@ -19,60 +26,20 @@ const ScrapList = () => {
     // Selected item modal state
     const [selectedItemDetail, setSelectedItemDetail] = useState(null);
 
-    useEffect(() => {
-        loadScraps();
-    }, []);
-
-    const loadScraps = async () => {
-        setLoading(true);
-        try {
-            const data = await api.getScraps();
-            if (Array.isArray(data)) {
-                setScraps(data);
-                setLoading(false);
-                return;
-            }
-        } catch (_) {}
-
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData'));
-            if (data && data.scraps) {
-                setScraps(data.scraps);
-            }
-        } catch (error) {
-            console.error('Error loading scraps:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
     const handleDelete = async (srNo) => {
-        if (window.confirm('Are you sure you want to delete this scrap return record?')) {
-            try {
-                await api.deleteScrap(srNo);
-            } catch (_) {}
-
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData')) || {};
-                data.scraps = (data.scraps || []).filter(s => s.srNo !== srNo);
-                localStorage.setItem('snglData', JSON.stringify(data));
-                loadScraps();
-            } catch (error) {
-                console.error('Error deleting scrap:', error);
-                alert('Error deleting scrap');
-            }
+        if (!window.confirm('Delete this scrap return record? Its quantities will be removed from the Stock Register.')) return;
+        setActionError('');
+        try {
+            await api.deleteScrap(srNo);
+            reload();
+        } catch (err) {
+            setActionError(err.message || 'Could not delete the scrap return.');
         }
     };
 
-    const formatDate = (d) => {
-        if (!d) return '—';
-        try { return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); }
-        catch { return d; }
-    };
-
-    // Filter raw scrap entries by date range & search
-    const getFilteredScraps = () => {
-        let list = [...scraps];
+    // Filter raw scrap entries by date range & search (any line's item name matches)
+    const filteredScrapEntries = useMemo(() => {
+        let list = scraps;
 
         if (startDate) {
             list = list.filter(s => new Date(s.date) >= new Date(startDate));
@@ -86,56 +53,58 @@ const ScrapList = () => {
             const term = searchTerm.toLowerCase();
             list = list.filter(s =>
                 (s.srNo || '').toLowerCase().includes(term) ||
-                (s.itemName || '').toLowerCase().includes(term) ||
                 (s.returnedBy || '').toLowerCase().includes(term) ||
                 (s.sourceOfShifting || '').toLowerCase().includes(term) ||
-                (s.location || '').toLowerCase().includes(term)
+                (s.location || '').toLowerCase().includes(term) ||
+                scrapLines(s).some(line => (line.itemName || '').toLowerCase().includes(term))
             );
         }
         return list;
-    };
+    }, [scraps, startDate, endDate, searchTerm]);
 
-    const filteredScrapEntries = getFilteredScraps();
-
-    // Compute Summary Table items: Sr. No., Item Name, Scrap Quantity Till Date
-    const computeItemSummary = () => {
-        const itemMap = {};
+    // Aggregated scrap by item. Quantities in different trades or units are
+    // never added together.
+    const itemSummaryList = useMemo(() => {
+        const itemMap = new Map();
 
         filteredScrapEntries.forEach(scrap => {
-            const items = (scrap.items && scrap.items.length > 0) ? scrap.items : [scrap];
-            items.forEach(item => {
-                const name = (item.itemName || '').trim();
-                if (!name) return;
-                const key = name.toLowerCase();
-                if (!itemMap[key]) {
-                    itemMap[key] = {
-                        itemName: name,
+            scrapLines(scrap).forEach(line => {
+                if (!line.itemName.trim()) return;
+                const key = stockKey(line.tradeSection, line.itemName, line.unit);
+                if (!itemMap.has(key)) {
+                    itemMap.set(key, {
+                        key,
+                        itemName: line.itemName,
                         totalQuantity: 0,
-                        unit: item.unit || 'Pieces',
-                        tradeSection: item.tradeSection || scrap.tradeSection || 'MASONRY',
+                        unit: line.unit,
+                        tradeSection: line.tradeSection,
                         entries: []
-                    };
+                    });
                 }
-                const qty = Number(item.quantity) || 0;
-                itemMap[key].totalQuantity += qty;
-                itemMap[key].entries.push({
+                const summary = itemMap.get(key);
+                summary.totalQuantity += line.quantity;
+                summary.entries.push({
                     srNo: scrap.srNo,
                     date: scrap.date,
                     location: scrap.location,
                     returnedBy: scrap.returnedBy,
                     sourceOfShifting: scrap.sourceOfShifting,
-                    quantity: qty,
-                    unit: item.unit || scrap.unit || 'Pieces',
-                    sourceDocType: item.sourceDocType || scrap.sourceDocType,
-                    sourceReference: item.sourceReference || scrap.sourceReference
+                    quantity: line.quantity,
+                    unit: line.unit,
+                    sourceDocType: line.sourceDocType,
+                    sourceReference: line.sourceReference
                 });
             });
         });
 
-        return Object.values(itemMap).sort((a, b) => a.itemName.localeCompare(b.itemName));
-    };
+        return Array.from(itemMap.values()).sort((a, b) =>
+            a.itemName.localeCompare(b.itemName) ||
+            a.tradeSection.localeCompare(b.tradeSection) ||
+            a.unit.localeCompare(b.unit)
+        );
+    }, [filteredScrapEntries]);
 
-    const itemSummaryList = computeItemSummary();
+    const canDelete = user?.role === 'admin';
 
     if (loading) {
         return <div className="loading">Loading scrap register...</div>;
@@ -153,6 +122,7 @@ const ScrapList = () => {
                 </div>
                 <div className="page-actions" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                     <button
+                        type="button"
                         onClick={() => setViewMode(viewMode === 'SUMMARY' ? 'ALL_ENTRIES' : 'SUMMARY')}
                         className="btn btn-outline"
                         style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
@@ -163,11 +133,21 @@ const ScrapList = () => {
                     <Link to="/scraps/new" className="btn btn-primary">
                         <FaPlus /> New Scrap
                     </Link>
-                    <button onClick={loadScraps} className="btn btn-outline">
+                    <button type="button" onClick={reload} className="btn btn-outline" title="Refresh">
                         <FaSync />
                     </button>
                 </div>
             </div>
+
+            {error && (
+                <div className="alert alert-danger">
+                    {error}{' '}
+                    <button type="button" className="btn btn-outline btn-sm" onClick={reload} style={{ marginLeft: '12px' }}>
+                        Retry
+                    </button>
+                </div>
+            )}
+            {actionError && <div className="alert alert-danger">{actionError}</div>}
 
             {/* Filter Section */}
             <div className="card" style={{ marginBottom: '20px' }}>
@@ -215,6 +195,7 @@ const ScrapList = () => {
                     {(startDate || endDate || searchTerm) && (
                         <div>
                             <button
+                                type="button"
                                 onClick={() => { setStartDate(''); setEndDate(''); setSearchTerm(''); }}
                                 className="btn btn-outline btn-sm"
                             >
@@ -250,7 +231,7 @@ const ScrapList = () => {
                                 ) : (
                                     itemSummaryList.map((item, idx) => (
                                         <tr
-                                            key={item.itemName}
+                                            key={item.key}
                                             onClick={() => setSelectedItemDetail(item)}
                                             style={{ cursor: 'pointer', transition: 'background 0.15s' }}
                                         >
@@ -270,6 +251,7 @@ const ScrapList = () => {
                                             </td>
                                             <td style={{ textAlign: 'center' }}>
                                                 <button
+                                                    type="button"
                                                     onClick={(e) => { e.stopPropagation(); setSelectedItemDetail(item); }}
                                                     className="btn btn-outline btn-sm"
                                                     style={{ fontSize: '0.75rem', padding: '4px 10px' }}
@@ -288,7 +270,7 @@ const ScrapList = () => {
                     </div>
                 </div>
             ) : (
-                /* ─── FULL REGISTER ENTRIES VIEW ─── */
+                /* ─── FULL REGISTER ENTRIES VIEW (one row per item line) ─── */
                 <div className="card">
                     <div className="table-responsive">
                         <table>
@@ -296,7 +278,7 @@ const ScrapList = () => {
                                 <tr>
                                     <th>SR #</th>
                                     <th>Date</th>
-                                    <th>Section</th>
+                                    <th>Trade</th>
                                     <th>Item Name</th>
                                     <th>Location</th>
                                     <th>Quantity</th>
@@ -312,42 +294,59 @@ const ScrapList = () => {
                                         <td colSpan="10" className="empty-state">No scrap records found</td>
                                     </tr>
                                 ) : (
-                                    filteredScrapEntries.map((scrap) => (
-                                        <tr key={scrap.srNo}>
-                                            <td><strong>{scrap.srNo}</strong></td>
-                                            <td>{formatDate(scrap.date)}</td>
-                                            <td>
-                                                <span className="badge badge-info" style={{ fontSize: '0.75rem' }}>
-                                                    {scrap.tradeSection || 'MASONRY'}
-                                                </span>
-                                            </td>
-                                            <td><strong>{scrap.itemName || (scrap.items ? scrap.items.map(i => i.itemName).join(', ') : '—')}</strong></td>
-                                            <td>{scrap.location || '—'}</td>
-                                            <td style={{ fontWeight: '600', color: '#d97706' }}>
-                                                {scrap.quantity} {scrap.unit}
-                                            </td>
-                                            <td>{scrap.returnedBy}</td>
-                                            <td>{scrap.sourceOfShifting || '—'}</td>
-                                            <td>
-                                                <span className="badge badge-secondary" style={{ fontSize: '0.7rem' }}>
-                                                    {scrap.sourceDocType}: {scrap.sourceReference || 'None'}
-                                                </span>
-                                            </td>
-                                            <td style={{ textAlign: 'center' }}>
-                                                <div className="action-buttons" style={{ justifyContent: 'center' }}>
-                                                    <Link to={`/scraps/view/${scrap.srNo}`} className="btn btn-outline btn-sm" title="View">
-                                                        <FaEye />
-                                                    </Link>
-                                                    <Link to={`/scraps/edit/${scrap.srNo}`} className="btn btn-outline btn-sm" title="Edit">
-                                                        <FaEdit />
-                                                    </Link>
-                                                    <button onClick={() => handleDelete(scrap.srNo)} className="btn btn-danger btn-sm" title="Delete">
-                                                        <FaTrash />
-                                                    </button>
-                                                </div>
-                                            </td>
-                                        </tr>
-                                    ))
+                                    filteredScrapEntries.map((scrap) => {
+                                        const lines = scrapLines(scrap);
+                                        return lines.map((line, index) => (
+                                            <tr key={`${scrap.srNo}-${index}`}>
+                                                {index === 0 && (
+                                                    <>
+                                                        <td rowSpan={lines.length}><strong>{scrap.srNo}</strong></td>
+                                                        <td rowSpan={lines.length}>{formatDate(scrap.date)}</td>
+                                                    </>
+                                                )}
+                                                <td>
+                                                    <span className="badge badge-info" style={{ fontSize: '0.75rem' }}>
+                                                        {line.tradeSection}
+                                                    </span>
+                                                </td>
+                                                <td><strong>{line.itemName || '—'}</strong></td>
+                                                {index === 0 && (
+                                                    <td rowSpan={lines.length}>{scrap.location || '—'}</td>
+                                                )}
+                                                <td style={{ fontWeight: '600', color: '#d97706' }}>
+                                                    {line.quantity} {line.unit}
+                                                </td>
+                                                {index === 0 && (
+                                                    <>
+                                                        <td rowSpan={lines.length}>{scrap.returnedBy}</td>
+                                                        <td rowSpan={lines.length}>{scrap.sourceOfShifting || '—'}</td>
+                                                    </>
+                                                )}
+                                                <td>
+                                                    <span className="badge badge-secondary" style={{ fontSize: '0.7rem' }}>
+                                                        {line.sourceDocType || '—'}: {line.sourceReference || 'None'}
+                                                    </span>
+                                                </td>
+                                                {index === 0 && (
+                                                    <td rowSpan={lines.length} style={{ textAlign: 'center' }}>
+                                                        <div className="action-buttons" style={{ justifyContent: 'center' }}>
+                                                            <Link to={`/scraps/view/${encodeURIComponent(scrap.srNo)}`} className="btn btn-outline btn-sm" title="View">
+                                                                <FaEye />
+                                                            </Link>
+                                                            <Link to={`/scraps/edit/${encodeURIComponent(scrap.srNo)}`} className="btn btn-outline btn-sm" title="Edit">
+                                                                <FaEdit />
+                                                            </Link>
+                                                            {canDelete && (
+                                                                <button type="button" onClick={() => handleDelete(scrap.srNo)} className="btn btn-danger btn-sm" title="Delete">
+                                                                    <FaTrash />
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    </td>
+                                                )}
+                                            </tr>
+                                        ));
+                                    })
                                 )}
                             </tbody>
                         </table>
@@ -357,12 +356,9 @@ const ScrapList = () => {
 
             {/* ─── MODAL: Item Detailed Entries (Opened when clicking item row in Summary) ─── */}
             {selectedItemDetail && (
-                <div style={{
-                    position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-                    background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '20px'
-                }}>
-                    <div style={{ background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '800px', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)' }}>
-                        <div style={{ padding: '16px 24px', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f8fafc' }}>
+                <div className="modal-overlay">
+                    <div className="modal" style={{ maxWidth: '800px', padding: 0 }}>
+                        <div className="modal-header">
                             <div>
                                 <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: '700', color: '#0f172a' }}>
                                     Scrap Entries for: {selectedItemDetail.itemName}
@@ -371,7 +367,7 @@ const ScrapList = () => {
                                     Total Accumulated Scrap: <strong style={{ color: '#d97706' }}>{selectedItemDetail.totalQuantity} {selectedItemDetail.unit}</strong>
                                 </div>
                             </div>
-                            <button onClick={() => setSelectedItemDetail(null)} className="btn btn-outline btn-sm" style={{ border: 'none', fontSize: '1.2rem' }}>
+                            <button type="button" onClick={() => setSelectedItemDetail(null)} className="modal-close" aria-label="Close">
                                 <FaTimes />
                             </button>
                         </div>
@@ -391,7 +387,7 @@ const ScrapList = () => {
                                     </thead>
                                     <tbody>
                                         {selectedItemDetail.entries.map((entry, i) => (
-                                            <tr key={i}>
+                                            <tr key={`${entry.srNo}-${i}`}>
                                                 <td><strong>{entry.srNo}</strong></td>
                                                 <td>{formatDate(entry.date)}</td>
                                                 <td>{entry.returnedBy}</td>
@@ -402,7 +398,7 @@ const ScrapList = () => {
                                                 </td>
                                                 <td>
                                                     <span className="badge badge-secondary" style={{ fontSize: '0.7rem' }}>
-                                                        {entry.sourceDocType}: {entry.sourceReference || '—'}
+                                                        {entry.sourceDocType || '—'}: {entry.sourceReference || '—'}
                                                     </span>
                                                 </td>
                                             </tr>
@@ -411,8 +407,8 @@ const ScrapList = () => {
                                 </table>
                             </div>
                         </div>
-                        <div style={{ padding: '12px 24px', borderTop: '1px solid #e2e8f0', textAlign: 'right', background: '#f8fafc' }}>
-                            <button onClick={() => setSelectedItemDetail(null)} className="btn btn-primary btn-sm">
+                        <div className="modal-footer">
+                            <button type="button" onClick={() => setSelectedItemDetail(null)} className="btn btn-primary btn-sm">
                                 Close
                             </button>
                         </div>

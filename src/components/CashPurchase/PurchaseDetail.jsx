@@ -1,51 +1,35 @@
 // src/components/CashPurchase/PurchaseDetail.jsx
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
-import { FaArrowLeft, FaEdit, FaLock, FaBoxes } from 'react-icons/fa';
-import { getTradeSectionLabel, getTradeSectionColor } from '../../data/preDefinedLists';
+import { FaArrowLeft, FaEdit, FaBoxes } from 'react-icons/fa';
+import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { formatDate, formatCurrency } from '../../utils/format';
+import { resolveItemSource } from '../../utils/registerFields';
+
+const lineTotal = (item) => {
+    if (item.total !== undefined && item.total !== null) return Number(item.total) || 0;
+    return (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0);
+};
 
 const PurchaseDetail = () => {
     const navigate = useNavigate();
     const { id } = useParams();
-    const [purchase, setPurchase] = useState(null);
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        loadPurchase();
-    }, [id]);
-
-    const loadPurchase = async () => {
-        setLoading(true);
-        let found = null;
-        try {
-            found = await api.getPurchase(id);
-        } catch (_) {}
-
-        if (!found || !found.cpNo) {
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData'));
-                if (data && data.purchases) {
-                    found = data.purchases.find(p => p.cpNo === id);
-                }
-            } catch (error) {
-                console.error('Error loading purchase:', error);
-            }
-        }
-        setPurchase(found || null);
-        setLoading(false);
-    };
+    const { data: purchase, loading, error } = useApiResource(() => api.getPurchase(id), [id]);
 
     if (loading) {
         return <div className="loading">Loading cash purchase details...</div>;
     }
 
-    if (!purchase) {
+    if (error || !purchase) {
         return (
             <div className="page-container">
                 <div className="card text-center" style={{ padding: '40px' }}>
                     <h2>Cash Purchase Not Found</h2>
-                    <p style={{ margin: '16px 0', color: '#6b7280' }}>Purchase number "{id}" could not be found.</p>
-                    <button onClick={() => navigate('/purchases')} className="btn btn-primary">
+                    <p style={{ margin: '16px 0', color: '#6b7280' }}>
+                        {error || `Purchase number "${id}" could not be found.`}
+                    </p>
+                    <button type="button" onClick={() => navigate('/purchases')} className="btn btn-primary">
                         <FaArrowLeft /> Back to Cash Purchases
                     </button>
                 </div>
@@ -53,20 +37,23 @@ const PurchaseDetail = () => {
         );
     }
 
+    const items = purchase.items || [];
+    const storeStockCount = items.filter(item => item.isStoreStockItem).length;
+
     return (
         <div className="page-container">
             <div className="page-header">
                 <div>
                     <h1 className="page-title">Cash Purchase: {purchase.cpNo}</h1>
-                    <span className="badge badge-secondary" style={{ marginTop: '8px', color: getTradeSectionColor(purchase.tradeSection) }}>
-                        {getTradeSectionLabel(purchase.tradeSection)}
+                    <span className="badge badge-secondary" style={{ marginTop: '8px' }}>
+                        {storeStockCount} of {items.length} line(s) in Store Stock
                     </span>
                 </div>
                 <div className="page-actions">
-                    <button onClick={() => navigate('/purchases')} className="btn btn-outline">
+                    <button type="button" onClick={() => navigate('/purchases')} className="btn btn-outline">
                         <FaArrowLeft /> Back
                     </button>
-                    <Link to={`/purchases/edit/${purchase.cpNo}`} className="btn btn-primary">
+                    <Link to={`/purchases/edit/${encodeURIComponent(purchase.cpNo)}`} className="btn btn-primary">
                         <FaEdit /> Edit Purchase
                     </Link>
                 </div>
@@ -83,11 +70,11 @@ const PurchaseDetail = () => {
                     </div>
                     <div>
                         <span className="label">Purchase Date</span>
-                        <span className="value">{new Date(purchase.purchaseDate).toLocaleDateString()}</span>
+                        <span className="value">{formatDate(purchase.purchaseDate)}</span>
                     </div>
                     <div>
                         <span className="label">Register Date</span>
-                        <span className="value">{purchase.registerDate ? new Date(purchase.registerDate).toLocaleDateString() : '—'}</span>
+                        <span className="value">{formatDate(purchase.registerDate)}</span>
                     </div>
                     <div>
                         <span className="label">Page No.</span>
@@ -120,7 +107,7 @@ const PurchaseDetail = () => {
                     <div>
                         <span className="label">Total Amount</span>
                         <span className="value" style={{ color: '#059669', fontWeight: '700' }}>
-                            PKR {(Number(purchase.totalAmount) || 0).toLocaleString('en-PK', { minimumFractionDigits: 2 })}
+                            {formatCurrency(purchase.totalAmount)}
                         </span>
                     </div>
                 </div>
@@ -136,9 +123,9 @@ const PurchaseDetail = () => {
             </div>
 
             {/* Purchase Items */}
-            <div className="card" style={{ marginBottom: '24px' }}>
+            <div className="card">
                 <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '16px', color: '#1f2937' }}>
-                    Section 2: Purchased Items ({purchase.items ? purchase.items.length : 0})
+                    Section 2: Purchased Items ({items.length})
                 </h3>
                 <div className="table-responsive">
                     <table>
@@ -155,62 +142,51 @@ const PurchaseDetail = () => {
                             </tr>
                         </thead>
                         <tbody>
-                            {purchase.items && purchase.items.map((item, idx) => (
-                                <tr key={idx}>
-                                    <td><span className="badge badge-info" style={{ fontSize: '0.7rem' }}>{item.tradeSection || purchase.tradeSection}</span></td>
-                                    <td><strong>{item.itemName}</strong></td>
-                                    <td>{item.quantity} {item.unit}</td>
-                                    <td>PKR {item.unitPrice}</td>
-                                    <td style={{ fontWeight: '700', color: '#059669' }}>PKR {(item.total || (item.quantity * item.unitPrice) || 0).toLocaleString()}</td>
-                                    <td>{item.location || '—'}</td>
-                                    <td>
-                                        <span className="badge badge-secondary" style={{ fontSize: '0.7rem' }}>
-                                            {item.sourceDocType || purchase.sourceDocType}: {item.sourceReference || purchase.sourceReference || 'None'}
-                                        </span>
-                                    </td>
-                                    <td>
-                                        {item.isStoreStockItem || purchase.isStoreStockItem ? (
-                                            <span className="badge badge-success"><FaBoxes /> Store Stock Item</span>
-                                        ) : (
-                                            <span className="badge badge-secondary">Direct Expense</span>
-                                        )}
-                                    </td>
+                            {items.length === 0 ? (
+                                <tr>
+                                    <td colSpan="8" className="empty-state">No items recorded.</td>
                                 </tr>
-                            ))}
+                            ) : (
+                                items.map((item, idx) => {
+                                    // Lines saved before per-item sources fall back to the bill's.
+                                    const { sourceDocType, sourceReference } = resolveItemSource(item, purchase);
+                                    return (
+                                        <tr key={idx}>
+                                            <td><span className="badge badge-info" style={{ fontSize: '0.7rem' }}>{item.tradeSection || purchase.tradeSection}</span></td>
+                                            <td><strong>{item.itemName}</strong></td>
+                                            <td>{item.quantity} {item.unit}</td>
+                                            <td>{formatCurrency(item.unitPrice)}</td>
+                                            <td style={{ fontWeight: '700', color: '#059669' }}>{formatCurrency(lineTotal(item))}</td>
+                                            <td>{item.location || '—'}</td>
+                                            <td>
+                                                <span className="badge badge-secondary" style={{ fontSize: '0.7rem' }}>
+                                                    {sourceDocType || '—'}
+                                                </span>{' '}
+                                                {sourceDocType === 'COMPLAINT' && sourceReference ? (
+                                                    <Link
+                                                        to={`/complaints/view/${encodeURIComponent(sourceReference)}`}
+                                                        style={{ color: '#2563eb', fontWeight: '600', textDecoration: 'underline', fontSize: '0.8rem' }}
+                                                    >
+                                                        {sourceReference}
+                                                    </Link>
+                                                ) : (
+                                                    <span style={{ fontSize: '0.8rem', color: '#4b5563' }}>{sourceReference || 'None'}</span>
+                                                )}
+                                            </td>
+                                            <td>
+                                                {item.isStoreStockItem ? (
+                                                    <span className="badge badge-success"><FaBoxes /> Store Stock Item</span>
+                                                ) : (
+                                                    <span className="badge badge-secondary">Direct Expense</span>
+                                                )}
+                                            </td>
+                                        </tr>
+                                    );
+                                })
+                            )}
                         </tbody>
                     </table>
                 </div>
-            </div>
-
-            {/* Source Document */}
-            <div className="card">
-                <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '16px', color: '#1f2937' }}>
-                    Source Document
-                </h3>
-                <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '8px' }}>
-                    <span className="badge badge-info" style={{ fontSize: '0.85rem', padding: '6px 12px' }}>
-                        {purchase.sourceDocType}
-                    </span>
-                    {purchase.sourceReference ? (
-                        purchase.sourceDocType === 'COMPLAINT' ? (
-                            <Link
-                                to={`/complaints/view/${encodeURIComponent(purchase.sourceReference)}`}
-                                style={{ color: '#2563eb', fontWeight: '600', textDecoration: 'underline', fontSize: '0.95rem' }}
-                            >
-                                {purchase.sourceReference}
-                            </Link>
-                        ) : (
-                            <strong style={{ fontSize: '0.95rem' }}>{purchase.sourceReference}</strong>
-                        )
-                    ) : (
-                        <span style={{ color: '#6b7280', fontStyle: 'italic', fontSize: '0.85rem' }}>No reference required</span>
-                    )}
-                </div>
-                {purchase.isStoreStockItem && (
-                    <div style={{ marginTop: '10px', padding: '8px 12px', background: '#f0fdf4', borderRadius: '6px', border: '1px solid #bbf7d0', display: 'inline-flex', alignItems: 'center', gap: '6px', color: '#166534', fontWeight: '600', fontSize: '0.85rem' }}>
-                        ✓ Marked as Store Stock Item — appears in Stock Register
-                    </div>
-                )}
             </div>
         </div>
     );

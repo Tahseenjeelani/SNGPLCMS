@@ -1,13 +1,16 @@
 // src/components/CashPurchase/PurchaseList.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { FaPlus, FaEdit, FaEye, FaTrash, FaSearch, FaSync, FaCalendarAlt } from 'react-icons/fa';
+import { FaPlus, FaEdit, FaEye, FaTrash, FaSearch, FaSync } from 'react-icons/fa';
 import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { useAuth } from '../../context/AuthContext';
+import { formatDate, formatCurrency } from '../../utils/format';
 
 const PurchaseList = () => {
-    const [purchases, setPurchases] = useState([]);
-    const [filteredPurchases, setFilteredPurchases] = useState([]);
-    const [loading, setLoading] = useState(true);
+    const { user } = useAuth();
+    const { data, loading, error, reload } = useApiResource(() => api.getPurchases(), []);
+    const purchases = useMemo(() => data || [], [data]);
 
     // Filters
     const [startDate, setStartDate] = useState('');
@@ -15,42 +18,10 @@ const PurchaseList = () => {
     const [selectedJobNo, setSelectedJobNo] = useState('ALL');
     const [selectedExpenseHead, setSelectedExpenseHead] = useState('ALL');
     const [searchTerm, setSearchTerm] = useState('');
+    const [actionError, setActionError] = useState('');
 
-    useEffect(() => {
-        loadPurchases();
-    }, []);
-
-    useEffect(() => {
-        filterPurchases();
-    }, [purchases, startDate, endDate, selectedJobNo, selectedExpenseHead, searchTerm]);
-
-    const loadPurchases = async () => {
-        setLoading(true);
-        try {
-            const data = await api.getPurchases();
-            if (Array.isArray(data)) {
-                setPurchases(data);
-                setFilteredPurchases(data);
-                setLoading(false);
-                return;
-            }
-        } catch (_) {}
-
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData'));
-            if (data && data.purchases) {
-                setPurchases(data.purchases);
-                setFilteredPurchases(data.purchases);
-            }
-        } catch (error) {
-            console.error('Error loading purchases:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const filterPurchases = () => {
-        let filtered = [...purchases];
+    const filteredPurchases = useMemo(() => {
+        let filtered = purchases;
 
         if (searchTerm.trim()) {
             const term = searchTerm.toLowerCase();
@@ -81,39 +52,35 @@ const PurchaseList = () => {
             filtered = filtered.filter(p => (p.expenseHead || '') === selectedExpenseHead);
         }
 
-        setFilteredPurchases(filtered);
-    };
+        return filtered;
+    }, [purchases, searchTerm, startDate, endDate, selectedJobNo, selectedExpenseHead]);
 
     const handleDelete = async (cpNo) => {
-        if (window.confirm('Are you sure you want to delete this cash purchase entry?')) {
-            try {
-                await api.deletePurchase(cpNo);
-            } catch (_) {}
-
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData')) || {};
-                data.purchases = (data.purchases || []).filter(p => p.cpNo !== cpNo);
-                localStorage.setItem('snglData', JSON.stringify(data));
-                loadPurchases();
-            } catch (error) {
-                console.error('Error deleting purchase:', error);
-                alert('Error deleting purchase');
-            }
+        if (!window.confirm('Delete this cash purchase entry? Its stock will be removed from the Stock Register.')) return;
+        setActionError('');
+        try {
+            await api.deletePurchase(cpNo);
+            reload();
+        } catch (err) {
+            setActionError(err.message || 'Could not delete the cash purchase.');
         }
-    };
-
-    const formatDate = (d) => {
-        if (!d) return '—';
-        try { return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); }
-        catch { return d; }
     };
 
     // Calculate total amount of all bills (filtered)
     const grandTotalAmount = filteredPurchases.reduce((sum, p) => sum + (Number(p.totalAmount) || 0), 0);
 
     // Dynamic lists for filters
-    const existingJobNumbers = Array.from(new Set(purchases.map(p => p.jobNo).filter(Boolean)));
-    const existingExpenseHeads = Array.from(new Set(purchases.map(p => p.expenseHead).filter(Boolean)));
+    const existingJobNumbers = useMemo(
+        () => Array.from(new Set(purchases.map(p => p.jobNo).filter(Boolean))),
+        [purchases]
+    );
+    const existingExpenseHeads = useMemo(
+        () => Array.from(new Set(purchases.map(p => p.expenseHead).filter(Boolean))),
+        [purchases]
+    );
+
+    const filtersActive = Boolean(startDate || endDate || selectedJobNo !== 'ALL' || selectedExpenseHead !== 'ALL' || searchTerm);
+    const canDelete = user?.role === 'admin';
 
     if (loading) {
         return <div className="loading">Loading cash purchases...</div>;
@@ -132,11 +99,21 @@ const PurchaseList = () => {
                     <Link to="/purchases/new" className="btn btn-primary">
                         <FaPlus /> New Cash Purchase
                     </Link>
-                    <button onClick={loadPurchases} className="btn btn-outline">
+                    <button type="button" onClick={reload} className="btn btn-outline">
                         <FaSync /> Refresh
                     </button>
                 </div>
             </div>
+
+            {error && (
+                <div className="alert alert-danger">
+                    {error}{' '}
+                    <button type="button" className="btn btn-outline btn-sm" onClick={reload} style={{ marginLeft: '12px' }}>
+                        Retry
+                    </button>
+                </div>
+            )}
+            {actionError && <div className="alert alert-danger">{actionError}</div>}
 
             {/* Total Amount of ALL Bills Display */}
             <div style={{
@@ -155,11 +132,11 @@ const PurchaseList = () => {
                         Total Amount of All Bills ({filteredPurchases.length} Records)
                     </div>
                     <div style={{ fontSize: '2.1rem', fontWeight: '800', color: '#38bdf8', marginTop: '4px' }}>
-                        PKR {grandTotalAmount.toLocaleString('en-PK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatCurrency(grandTotalAmount)}
                     </div>
                 </div>
                 <div style={{ textAlign: 'right', fontSize: '0.85rem', color: '#cbd5e1' }}>
-                    <div>Filter Active: {selectedJobNo !== 'ALL' || selectedExpenseHead !== 'ALL' || startDate || endDate ? 'Yes' : 'No'}</div>
+                    <div>Filter Active: {filtersActive ? 'Yes' : 'No'}</div>
                 </div>
             </div>
 
@@ -238,9 +215,10 @@ const PurchaseList = () => {
                         </select>
                     </div>
                 </div>
-                {(startDate || endDate || selectedJobNo !== 'ALL' || selectedExpenseHead !== 'ALL' || searchTerm) && (
+                {filtersActive && (
                     <div style={{ marginTop: '12px', textAlign: 'right' }}>
                         <button
+                            type="button"
                             onClick={() => { setStartDate(''); setEndDate(''); setSelectedJobNo('ALL'); setSelectedExpenseHead('ALL'); setSearchTerm(''); }}
                             className="btn btn-outline btn-sm"
                         >
@@ -285,31 +263,34 @@ const PurchaseList = () => {
                                             </span>
                                         </td>
                                         <td style={{ textAlign: 'right', fontWeight: '700', color: '#059669', fontSize: '1rem' }}>
-                                            PKR {(Number(purchase.totalAmount) || 0).toLocaleString('en-PK', { minimumFractionDigits: 2 })}
+                                            {formatCurrency(purchase.totalAmount)}
                                         </td>
                                         <td style={{ textAlign: 'center' }}>
                                             <div className="action-buttons" style={{ justifyContent: 'center' }}>
                                                 <Link
-                                                    to={`/purchases/view/${purchase.cpNo}`}
+                                                    to={`/purchases/view/${encodeURIComponent(purchase.cpNo)}`}
                                                     className="btn btn-outline btn-sm"
                                                     title="View"
                                                 >
                                                     <FaEye />
                                                 </Link>
                                                 <Link
-                                                    to={`/purchases/edit/${purchase.cpNo}`}
+                                                    to={`/purchases/edit/${encodeURIComponent(purchase.cpNo)}`}
                                                     className="btn btn-outline btn-sm"
                                                     title="Edit"
                                                 >
                                                     <FaEdit />
                                                 </Link>
-                                                <button
-                                                    onClick={() => handleDelete(purchase.cpNo)}
-                                                    className="btn btn-danger btn-sm"
-                                                    title="Delete"
-                                                >
-                                                    <FaTrash />
-                                                </button>
+                                                {canDelete && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDelete(purchase.cpNo)}
+                                                        className="btn btn-danger btn-sm"
+                                                        title="Delete"
+                                                    >
+                                                        <FaTrash />
+                                                    </button>
+                                                )}
                                             </div>
                                         </td>
                                     </tr>
@@ -321,7 +302,7 @@ const PurchaseList = () => {
 
                 <div className="table-footer" style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Showing {filteredPurchases.length} of {purchases.length} bills</span>
-                    <strong>Grand Total: PKR {grandTotalAmount.toLocaleString('en-PK', { minimumFractionDigits: 2 })}</strong>
+                    <strong>Grand Total: {formatCurrency(grandTotalAmount)}</strong>
                 </div>
             </div>
         </div>

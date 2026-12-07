@@ -142,13 +142,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    cursor: pointer;
     padding: 4px 8px;
-    border-radius: 6px;
-}
-
-.user-info:hover {
-    background: var(--gray-50);
 }
 
 .user-icon {
@@ -160,6 +154,17 @@
     font-size: 0.875rem;
     font-weight: 500;
     color: var(--gray-700);
+}
+
+.user-role {
+    font-size: 0.65rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 2px 8px;
+    border-radius: 20px;
+    background: var(--primary-light);
+    color: var(--primary-dark);
 }
 
 @media (max-width: 768px) {

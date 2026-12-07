@@ -1,9 +1,23 @@
 // src/components/ScrapReturn/ScrapForm.jsx
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { FaPlus, FaTrash, FaSave, FaTimes, FaInfoCircle } from 'react-icons/fa';
+import { FaPlus, FaTrash, FaSave, FaTimes, FaEdit, FaSync } from 'react-icons/fa';
 import { TRADE_SECTIONS, UNITS, SOURCE_DOC_TYPES, getSourceDocConfig } from '../../data/preDefinedLists';
 import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { todayInputDate, toInputDate } from '../../utils/format';
+import { resolveItemSource } from '../../utils/registerFields';
+
+const emptyItem = (tradeSection) => ({
+    tradeSection,
+    selectedStockKey: '',
+    itemName: '',
+    quantity: 1,
+    unit: 'Pieces',
+    sourceDocType: 'COMPLAINT',
+    sourceReference: '',
+    description: ''
+});
 
 const ScrapForm = () => {
     const navigate = useNavigate();
@@ -11,128 +25,84 @@ const ScrapForm = () => {
     const isEdit = !!id;
 
     const [formData, setFormData] = useState({
-        date: new Date().toISOString().split('T')[0],
+        date: todayInputDate(),
         location: '',
         returnedBy: '',
         sourceOfShifting: '',
-        items: [],
+        receivedBy: 'Store Keeper',
         remarks: ''
     });
-
-    const [newItem, setNewItem] = useState({
-        tradeSection: 'MASONRY',
-        selectedStockId: '',
-        itemName: '',
-        quantity: 1,
-        unit: 'Pieces',
-        sourceDocType: 'COMPLAINT',
-        sourceReference: '',
-        description: ''
-    });
-
-    const [allTradeItems, setAllTradeItems] = useState([]);
-    const [openComplaints, setOpenComplaints] = useState([]);
-    const [loading, setLoading] = useState(false);
+    const [items, setItems] = useState([]);
+    const [newItem, setNewItem] = useState(() => emptyItem(TRADE_SECTIONS[0].value));
+    const [editingIndex, setEditingIndex] = useState(null);
+    const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
 
+    const {
+        data: stockData,
+        error: stockError,
+        reload: reloadStock
+    } = useApiResource(() => api.getStock(), []);
+    const {
+        data: complaintsData,
+        error: complaintsError,
+        reload: reloadComplaints
+    } = useApiResource(() => api.getOpenComplaints(), []);
+    const {
+        data: scrap,
+        loading: scrapLoading,
+        error: scrapError
+    } = useApiResource(() => (isEdit ? api.getScrap(id) : Promise.resolve(null)), [id]);
+
+    const stockRows = useMemo(() => stockData || [], [stockData]);
+    const openComplaints = useMemo(() => complaintsData || [], [complaintsData]);
+
     useEffect(() => {
-        loadAllTradeItems();
-        loadOpenComplaints();
-        if (isEdit) loadScrap();
-    }, [id]);
+        if (!scrap) return;
+        setFormData({
+            date: toInputDate(scrap.date),
+            location: scrap.location || '',
+            returnedBy: scrap.returnedBy || '',
+            sourceOfShifting: scrap.sourceOfShifting || '',
+            receivedBy: scrap.receivedBy || 'Store Keeper',
+            remarks: scrap.remarks || ''
+        });
 
-    const loadAllTradeItems = () => {
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData')) || {};
-            const issues = data.issues || [];
-            const purchases = data.purchases || [];
-            const manualStocks = data.manualStocks || [];
+        const storedItems = Array.isArray(scrap.items) && scrap.items.length > 0 ? scrap.items : [scrap];
+        setItems(storedItems.map(item => {
+            const source = resolveItemSource(item, scrap);
+            return {
+                tradeSection: item.tradeSection || scrap.tradeSection || TRADE_SECTIONS[0].value,
+                itemName: item.itemName || '',
+                quantity: Number(item.quantity) || 0,
+                unit: item.unit || scrap.unit || 'Pieces',
+                // Matches the API default for lines saved without a source type.
+                sourceDocType: source.sourceDocType || 'ROUTINE_WORK',
+                sourceReference: source.sourceReference,
+                description: item.description || ''
+            };
+        }));
+    }, [scrap]);
 
-            const itemMap = {};
+    const tradeStockItems = useMemo(
+        () => stockRows.filter(row => row.tradeSection === newItem.tradeSection),
+        [stockRows, newItem.tradeSection]
+    );
 
-            purchases.forEach(p => {
-                const trade = p.tradeSection || 'MASONRY';
-                (p.items || []).forEach(item => {
-                    const name = (item.itemName || '').trim();
-                    if (!name) return;
-                    const key = `${trade}_${name.toLowerCase()}`;
-                    if (!itemMap[key]) {
-                        itemMap[key] = { itemId: key, itemName: name, tradeSection: trade, unit: item.unit || 'Pieces' };
-                    }
-                });
-            });
-
-            issues.forEach(iss => {
-                const trade = iss.tradeSection || 'MASONRY';
-                const name = (iss.itemName || '').trim();
-                if (!name) return;
-                const key = `${trade}_${name.toLowerCase()}`;
-                if (!itemMap[key]) {
-                    itemMap[key] = { itemId: key, itemName: name, tradeSection: trade, unit: iss.unit || 'Pieces' };
-                }
-            });
-
-            manualStocks.forEach(m => {
-                const trade = m.tradeSection || 'MASONRY';
-                const name = (m.itemName || '').trim();
-                if (!name) return;
-                const key = `${trade}_${name.toLowerCase()}`;
-                if (!itemMap[key]) {
-                    itemMap[key] = { itemId: key, itemName: name, tradeSection: trade, unit: m.unit || 'Pieces' };
-                }
-            });
-
-            setAllTradeItems(Object.values(itemMap));
-        } catch (e) {
-            console.error('Error loading trade items:', e);
+    // A line that already points at a complaint which is no longer Open stays
+    // selectable; the API permits keeping an existing link.
+    const complaintOptions = useMemo(() => {
+        if (
+            newItem.sourceDocType !== 'COMPLAINT' ||
+            !newItem.sourceReference ||
+            openComplaints.some(c => c.id === newItem.sourceReference)
+        ) {
+            return openComplaints;
         }
-    };
+        return [{ id: newItem.sourceReference, complainant: 'no longer open', description: '' }, ...openComplaints];
+    }, [openComplaints, newItem.sourceDocType, newItem.sourceReference]);
 
-    const loadOpenComplaints = useCallback(async () => {
-        try {
-            const complaints = await api.getOpenComplaints();
-            if (Array.isArray(complaints)) { setOpenComplaints(complaints); return; }
-        } catch (_) {}
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData'));
-            setOpenComplaints((data?.complaints || []).filter(c => c.status === 'Open'));
-        } catch (e) { console.error(e); }
-    }, []);
-
-    const loadScrap = async () => {
-        let scrap = null;
-        try {
-            scrap = await api.getScrap(id);
-        } catch (_) {}
-
-        if (!scrap || !scrap.srNo) {
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData'));
-                scrap = (data?.scraps || []).find(s => s.srNo === id);
-            } catch (e) { console.error(e); }
-        }
-
-        if (scrap) {
-            const itemsList = (scrap.items && scrap.items.length > 0) ? scrap.items : [{
-                tradeSection: scrap.tradeSection || 'MASONRY',
-                itemName: scrap.itemName || '',
-                quantity: scrap.quantity || 1,
-                unit: scrap.unit || 'Pieces',
-                sourceDocType: scrap.sourceDocType || 'COMPLAINT',
-                sourceReference: scrap.sourceReference || '',
-                description: scrap.description || ''
-            }];
-
-            setFormData({
-                date: scrap.date ? new Date(scrap.date).toISOString().split('T')[0] : new Date().toISOString().split('T')[0],
-                location: scrap.location || '',
-                returnedBy: scrap.returnedBy || '',
-                sourceOfShifting: scrap.sourceOfShifting || '',
-                items: itemsList,
-                remarks: scrap.remarks || ''
-            });
-        }
-    };
+    const itemSourceConfig = getSourceDocConfig(newItem.sourceDocType);
 
     const handleHeaderChange = (e) => {
         const { name, value } = e.target;
@@ -151,9 +121,16 @@ const ScrapForm = () => {
             setNewItem(prev => ({
                 ...prev,
                 tradeSection: value,
-                selectedStockId: '',
-                itemName: ''
+                selectedStockKey: '',
+                itemName: '',
+                unit: 'Pieces'
             }));
+            return;
+        }
+
+        if (name === 'itemName') {
+            // Typing a name detaches the line from the picked register row.
+            setNewItem(prev => ({ ...prev, itemName: value, selectedStockKey: '' }));
             return;
         }
 
@@ -163,58 +140,75 @@ const ScrapForm = () => {
     const handleStockSelect = (e) => {
         const val = e.target.value;
         if (val === '__NEW__') {
-            setNewItem(prev => ({ ...prev, selectedStockId: '__NEW__', itemName: '' }));
-        } else {
-            const found = allTradeItems.find(s => s.itemId === val);
-            setNewItem(prev => ({
-                ...prev,
-                selectedStockId: val,
-                itemName: found ? found.itemName : '',
-                unit: found ? found.unit : prev.unit
-            }));
+            setNewItem(prev => ({ ...prev, selectedStockKey: '__NEW__', itemName: '' }));
+            return;
         }
+        const found = stockRows.find(row => row.key === val);
+        setNewItem(prev => ({
+            ...prev,
+            selectedStockKey: val,
+            itemName: found ? found.itemName : prev.itemName,
+            unit: found ? found.unit : prev.unit
+        }));
     };
 
-    const handleAddItem = () => {
-        if (!newItem.itemName.trim()) { setError('Item name is required for Section 2 item.'); return; }
-        if (!newItem.quantity || Number(newItem.quantity) <= 0) { setError('Item Quantity must be > 0.'); return; }
-        if (newItem.sourceDocType === 'COMPLAINT' && !newItem.sourceReference) {
-            setError('Please select a Complaint reference for the item.');
-            return;
+    const validateLine = () => {
+        if (!newItem.itemName.trim()) return 'Item name is required for the scrap line.';
+        if (!Number.isFinite(Number(newItem.quantity)) || Number(newItem.quantity) <= 0) {
+            return 'Item Quantity must be greater than 0.';
         }
-        if (newItem.sourceDocType !== 'ROUTINE_WORK' && newItem.sourceDocType !== 'COMPLAINT' && !newItem.sourceReference.trim()) {
-            setError(`Reference document number is required for ${newItem.sourceDocType}.`);
-            return;
+        if (itemSourceConfig.requiresRef && !newItem.sourceReference.trim()) {
+            return itemSourceConfig.refIsDropdown
+                ? 'Please select a Complaint reference for the item.'
+                : `Reference document number is required for ${itemSourceConfig.label}.`;
         }
+        return null;
+    };
 
+    const handleSaveItem = () => {
+        const validationError = validateLine();
+        if (validationError) {
+            setError(validationError);
+            return;
+        }
         setError('');
-        setFormData(prev => ({
-            ...prev,
-            items: [...prev.items, {
-                tradeSection: newItem.tradeSection,
-                itemName: newItem.itemName.trim(),
-                quantity: Number(newItem.quantity),
-                unit: newItem.unit,
-                sourceDocType: newItem.sourceDocType,
-                sourceReference: newItem.sourceDocType === 'ROUTINE_WORK' ? '' : newItem.sourceReference.trim(),
-                description: newItem.description || ''
-            }]
-        }));
 
-        setNewItem({
+        const line = {
             tradeSection: newItem.tradeSection,
-            selectedStockId: '',
-            itemName: '',
-            quantity: 1,
-            unit: 'Pieces',
-            sourceDocType: 'COMPLAINT',
-            sourceReference: '',
-            description: ''
+            itemName: newItem.itemName.trim(),
+            quantity: Number(newItem.quantity),
+            unit: newItem.unit,
+            sourceDocType: newItem.sourceDocType,
+            sourceReference: newItem.sourceDocType === 'ROUTINE_WORK' ? '' : newItem.sourceReference.trim(),
+            description: newItem.description || ''
+        };
+
+        setItems(prev => {
+            if (editingIndex === null) return [...prev, line];
+            return prev.map((item, index) => (index === editingIndex ? line : item));
         });
+        setEditingIndex(null);
+        setNewItem(emptyItem(newItem.tradeSection));
+    };
+
+    const handleEditItem = (index) => {
+        setEditingIndex(index);
+        setNewItem({ ...items[index], selectedStockKey: '' });
+        setError('');
+    };
+
+    const handleCancelEdit = () => {
+        setEditingIndex(null);
+        setNewItem(emptyItem(newItem.tradeSection));
     };
 
     const handleRemoveItem = (index) => {
-        setFormData(prev => ({ ...prev, items: prev.items.filter((_, i) => i !== index) }));
+        setItems(prev => prev.filter((_, i) => i !== index));
+        if (editingIndex === index) {
+            handleCancelEdit();
+        } else if (editingIndex !== null && index < editingIndex) {
+            setEditingIndex(editingIndex - 1);
+        }
     };
 
     const handleSubmit = async (e) => {
@@ -222,28 +216,34 @@ const ScrapForm = () => {
         setError('');
 
         if (!formData.returnedBy.trim()) {
-            setError('"Return By" field is required in Header Section 1.');
+            setError('"Return By" is required.');
             return;
         }
-        if (formData.items.length === 0) {
-            setError('Please add at least one item in Section 2.');
+        if (items.length === 0) {
+            setError('Please add at least one item.');
             return;
         }
 
-        setLoading(true);
-
-        const firstItem = formData.items[0] || {};
+        // Every line is sent; the API derives the single-item mirror fields.
         const payload = {
-            ...formData,
-            tradeSection: firstItem.tradeSection,
-            itemName: firstItem.itemName,
-            quantity: firstItem.quantity,
-            unit: firstItem.unit,
-            sourceDocType: firstItem.sourceDocType,
-            sourceReference: firstItem.sourceReference
+            date: formData.date,
+            location: formData.location.trim(),
+            returnedBy: formData.returnedBy.trim(),
+            sourceOfShifting: formData.sourceOfShifting.trim(),
+            receivedBy: formData.receivedBy.trim(),
+            remarks: formData.remarks,
+            items: items.map(item => ({
+                tradeSection: item.tradeSection,
+                itemName: item.itemName,
+                quantity: Number(item.quantity),
+                unit: item.unit,
+                sourceDocType: item.sourceDocType,
+                sourceReference: item.sourceReference,
+                description: item.description
+            }))
         };
 
-        // Try API
+        setSaving(true);
         try {
             if (isEdit) {
                 await api.updateScrap(id, payload);
@@ -251,66 +251,49 @@ const ScrapForm = () => {
                 await api.createScrap(payload);
             }
             navigate('/scraps');
-            return;
-        } catch (apiErr) {
-            console.warn('API call failed, using localStorage fallback:', apiErr);
-        }
-
-        // Fallback localStorage
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData')) || { scraps: [], counters: { scrap: 0 } };
-            const now = new Date().toISOString();
-
-            if (isEdit) {
-                const index = data.scraps.findIndex(s => s.srNo === id);
-                if (index !== -1) {
-                    data.scraps[index] = { ...data.scraps[index], ...payload, modifiedBy: 'Admin', modifiedAt: now };
-                }
-            } else {
-                data.counters = data.counters || {};
-                data.counters.scrap = (data.counters.scrap || 0) + 1;
-                const srNo = `SR-${String(data.counters.scrap).padStart(3, '0')}`;
-                data.scraps = data.scraps || [];
-                data.scraps.push({
-                    srNo,
-                    ...payload,
-                    createdBy: 'Admin',
-                    createdAt: now,
-                    modifiedBy: 'Admin',
-                    modifiedAt: now,
-                    isActive: true
-                });
-            }
-
-            localStorage.setItem('snglData', JSON.stringify(data));
-            navigate('/scraps');
-        } catch (localErr) {
-            console.error('localStorage save error:', localErr);
-            setError('Failed to save scrap return entry.');
+        } catch (err) {
+            setError(err.message || 'Failed to save the scrap return entry.');
         } finally {
-            setLoading(false);
+            setSaving(false);
         }
     };
 
-    const tradeStockItems = allTradeItems.filter(s => s.tradeSection === newItem.tradeSection);
-    const itemSourceConfig = getSourceDocConfig(newItem.sourceDocType);
+    if (isEdit && scrapLoading) {
+        return <div className="loading">Loading scrap return...</div>;
+    }
+
+    if (scrapError) {
+        return (
+            <div className="page-container">
+                <div className="alert alert-danger">{scrapError}</div>
+                <button type="button" onClick={() => navigate('/scraps')} className="btn btn-outline">
+                    <FaTimes /> Back to Scrap Returns
+                </button>
+            </div>
+        );
+    }
 
     return (
         <div className="page-container">
             <div className="page-header">
                 <h1 className="page-title">{isEdit ? 'Edit Scrap Return Entry' : 'New Scrap Return Entry'}</h1>
                 <div className="page-actions">
-                    <button onClick={() => navigate('/scraps')} className="btn btn-outline">
+                    <button type="button" onClick={() => navigate('/scraps')} className="btn btn-outline">
                         <FaTimes /> Cancel
                     </button>
                 </div>
             </div>
 
-            {error && (
-                <div style={{ marginBottom: '16px', padding: '12px 16px', background: '#fef2f2', border: '1px solid #fca5a5', borderRadius: '6px', color: '#dc2626' }}>
-                    {error}
+            {error && <div className="alert alert-danger">{error}</div>}
+            {stockError && (
+                <div className="alert alert-warning">
+                    {stockError}{' '}
+                    <button type="button" className="btn btn-outline btn-sm" onClick={reloadStock} style={{ marginLeft: '12px' }}>
+                        <FaSync /> Retry
+                    </button>
                 </div>
             )}
+            {complaintsError && <div className="alert alert-warning">{complaintsError}</div>}
 
             <form onSubmit={handleSubmit}>
                 {/* ─── SECTION 1: HEADER INFORMATION ─────────────────────────── */}
@@ -341,6 +324,11 @@ const ScrapForm = () => {
                             <input type="text" name="sourceOfShifting" value={formData.sourceOfShifting}
                                 onChange={handleHeaderChange} className="form-control" placeholder="Manual text entry (e.g. Dismantled structure, Site transfer)" />
                         </div>
+                        <div className="form-group">
+                            <label className="form-label">Received By</label>
+                            <input type="text" name="receivedBy" value={formData.receivedBy}
+                                onChange={handleHeaderChange} className="form-control" placeholder="Store Keeper name" />
+                        </div>
                     </div>
                 </div>
 
@@ -355,7 +343,7 @@ const ScrapForm = () => {
 
                     <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '8px', border: '1px solid #cbd5e1', marginBottom: '20px' }}>
                         <h4 style={{ margin: '0 0 12px 0', fontSize: '0.9rem', color: '#0f172a', fontWeight: '600' }}>
-                            Add Scrap Item
+                            {editingIndex === null ? 'Add Scrap Item' : `Editing Item ${editingIndex + 1}`}
                         </h4>
                         <div className="form-row">
                             <div className="form-group">
@@ -368,10 +356,10 @@ const ScrapForm = () => {
                             </div>
                             <div className="form-group">
                                 <label className="form-label">Item Selection</label>
-                                <select value={newItem.selectedStockId} onChange={handleStockSelect} className="form-control">
+                                <select value={newItem.selectedStockKey} onChange={handleStockSelect} className="form-control">
                                     <option value="">— Select Existing Item —</option>
-                                    {tradeStockItems.map(s => (
-                                        <option key={s.itemId} value={s.itemId}>{s.itemName} ({s.unit})</option>
+                                    {tradeStockItems.map(row => (
+                                        <option key={row.key} value={row.key}>{row.itemName} ({row.unit})</option>
                                     ))}
                                     <option value="__NEW__">+ Type New Item Name</option>
                                 </select>
@@ -379,7 +367,7 @@ const ScrapForm = () => {
                             <div className="form-group">
                                 <label className="form-label">Item Name *</label>
                                 <input type="text" name="itemName" value={newItem.itemName} onChange={handleNewItemChange}
-                                    className="form-control" placeholder="Item Name..." required />
+                                    className="form-control" placeholder="Item Name..." />
                             </div>
                         </div>
 
@@ -387,7 +375,7 @@ const ScrapForm = () => {
                             <div className="form-group">
                                 <label className="form-label">Quantity *</label>
                                 <input type="number" name="quantity" value={newItem.quantity} onChange={handleNewItemChange}
-                                    className="form-control" min="0.01" step="any" required />
+                                    className="form-control" min="0.01" step="any" />
                             </div>
                             <div className="form-group">
                                 <label className="form-label">Unit *</label>
@@ -406,13 +394,20 @@ const ScrapForm = () => {
                                 </select>
                             </div>
                             <div className="form-group" style={{ flex: 1.5 }}>
-                                <label className="form-label">Source Document No. *</label>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                    <label className="form-label">Source Document No. *</label>
+                                    {newItem.sourceDocType === 'COMPLAINT' && (
+                                        <button type="button" className="btn btn-outline btn-sm" onClick={reloadComplaints} title="Reload open complaints">
+                                            <FaSync /> Refresh
+                                        </button>
+                                    )}
+                                </div>
                                 {newItem.sourceDocType === 'COMPLAINT' ? (
-                                    <select name="sourceReference" value={newItem.sourceReference} onChange={handleNewItemChange} className="form-control" required>
+                                    <select name="sourceReference" value={newItem.sourceReference} onChange={handleNewItemChange} className="form-control">
                                         <option value="">— Select Open Complaint —</option>
-                                        {openComplaints.map(c => (
+                                        {complaintOptions.map(c => (
                                             <option key={c.id} value={c.id}>
-                                                {c.id} — {c.complainant} ({c.description?.slice(0, 30)}...)
+                                                {c.id} — {c.complainant} ({c.description?.slice(0, 30)}{c.description?.length > 30 ? '…' : ''})
                                             </option>
                                         ))}
                                     </select>
@@ -420,14 +415,19 @@ const ScrapForm = () => {
                                     <input type="text" value="No Reference Needed" className="form-control" disabled />
                                 ) : (
                                     <input type="text" name="sourceReference" value={newItem.sourceReference} onChange={handleNewItemChange}
-                                        className="form-control" placeholder={`Enter ${itemSourceConfig.label} #...`} required />
+                                        className="form-control" placeholder={`Enter ${itemSourceConfig.label} #...`} />
                                 )}
                             </div>
                         </div>
 
-                        <div style={{ textAlign: 'right', marginTop: '12px' }}>
-                            <button type="button" onClick={handleAddItem} className="btn btn-primary">
-                                <FaPlus /> Add Item to Entry
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' }}>
+                            {editingIndex !== null && (
+                                <button type="button" onClick={handleCancelEdit} className="btn btn-outline">
+                                    Cancel Edit
+                                </button>
+                            )}
+                            <button type="button" onClick={handleSaveItem} className="btn btn-primary">
+                                {editingIndex === null ? <><FaPlus /> Add Item to Entry</> : <><FaSave /> Update Item</>}
                             </button>
                         </div>
                     </div>
@@ -446,13 +446,13 @@ const ScrapForm = () => {
                                 </tr>
                             </thead>
                             <tbody>
-                                {formData.items.length === 0 ? (
+                                {items.length === 0 ? (
                                     <tr>
                                         <td colSpan="6" className="empty-state">No scrap items added to this entry yet.</td>
                                     </tr>
                                 ) : (
-                                    formData.items.map((item, idx) => (
-                                        <tr key={idx}>
+                                    items.map((item, idx) => (
+                                        <tr key={idx} style={editingIndex === idx ? { background: '#eff6ff' } : undefined}>
                                             <td>{idx + 1}</td>
                                             <td><span className="badge badge-info">{item.tradeSection}</span></td>
                                             <td><strong>{item.itemName}</strong></td>
@@ -463,9 +463,14 @@ const ScrapForm = () => {
                                                 </span>
                                             </td>
                                             <td style={{ textAlign: 'center' }}>
-                                                <button type="button" onClick={() => handleRemoveItem(idx)} className="btn btn-danger btn-sm">
-                                                    <FaTrash />
-                                                </button>
+                                                <div className="action-buttons" style={{ justifyContent: 'center' }}>
+                                                    <button type="button" onClick={() => handleEditItem(idx)} className="btn btn-outline btn-sm" title="Edit item">
+                                                        <FaEdit />
+                                                    </button>
+                                                    <button type="button" onClick={() => handleRemoveItem(idx)} className="btn btn-danger btn-sm" title="Remove item">
+                                                        <FaTrash />
+                                                    </button>
+                                                </div>
                                             </td>
                                         </tr>
                                     ))
@@ -488,8 +493,8 @@ const ScrapForm = () => {
                 </div>
 
                 <div className="form-actions">
-                    <button type="submit" className="btn btn-primary" disabled={loading}>
-                        <FaSave /> {loading ? 'Saving...' : (isEdit ? 'Update Scrap Entry' : 'Create Scrap Return Entry')}
+                    <button type="submit" className="btn btn-primary" disabled={saving}>
+                        <FaSave /> {saving ? 'Saving...' : (isEdit ? 'Update Scrap Entry' : 'Create Scrap Return Entry')}
                     </button>
                 </div>
             </form>

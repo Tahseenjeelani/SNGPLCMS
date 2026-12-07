@@ -1,51 +1,31 @@
 // src/components/IssueRegister/IssueDetail.jsx
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
-import { FaArrowLeft, FaEdit, FaLock } from 'react-icons/fa';
+import { FaArrowLeft, FaEdit } from 'react-icons/fa';
 import { getTradeSectionLabel, getTradeSectionColor } from '../../data/preDefinedLists';
+import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { formatDate } from '../../utils/format';
+import { issuedQuantityOf, returnQuantityOf } from '../../utils/registerFields';
 
 const IssueDetail = () => {
     const navigate = useNavigate();
     const { id } = useParams();
-    const [issue, setIssue] = useState(null);
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        loadIssue();
-    }, [id]);
-
-    const loadIssue = async () => {
-        setLoading(true);
-        let found = null;
-        try {
-            found = await api.getIssue(id);
-        } catch (_) {}
-
-        if (!found || !found.irNo) {
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData'));
-                if (data && data.issues) {
-                    found = data.issues.find(i => i.irNo === id);
-                }
-            } catch (error) {
-                console.error('Error loading issue:', error);
-            }
-        }
-        setIssue(found || null);
-        setLoading(false);
-    };
+    const { data: issue, loading, error } = useApiResource(() => api.getIssue(id), [id]);
 
     if (loading) {
         return <div className="loading">Loading issue details...</div>;
     }
 
-    if (!issue) {
+    if (error || !issue) {
         return (
             <div className="page-container">
                 <div className="card text-center" style={{ padding: '40px' }}>
                     <h2>Issue Record Not Found</h2>
-                    <p style={{ margin: '16px 0', color: '#6b7280' }}>Issue number "{id}" could not be found.</p>
-                    <button onClick={() => navigate('/issues')} className="btn btn-primary">
+                    <p style={{ margin: '16px 0', color: '#6b7280' }}>
+                        {error || `Issue number "${id}" could not be found.`}
+                    </p>
+                    <button type="button" onClick={() => navigate('/issues')} className="btn btn-primary">
                         <FaArrowLeft /> Back to Issue Register
                     </button>
                 </div>
@@ -53,8 +33,8 @@ const IssueDetail = () => {
         );
     }
 
-    const issuedQty = issue.issuedQuantity !== undefined ? issue.issuedQuantity : (issue.isSiteReturn ? 0 : issue.quantity);
-    const returnQty = issue.returnQuantity !== undefined ? issue.returnQuantity : (issue.isSiteReturn ? issue.quantity : 0);
+    const issuedQty = issuedQuantityOf(issue);
+    const returnQty = returnQuantityOf(issue);
 
     return (
         <div className="page-container">
@@ -66,10 +46,10 @@ const IssueDetail = () => {
                     </span>
                 </div>
                 <div className="page-actions">
-                    <button onClick={() => navigate('/issues')} className="btn btn-outline">
+                    <button type="button" onClick={() => navigate('/issues')} className="btn btn-outline">
                         <FaArrowLeft /> Back
                     </button>
-                    <Link to={`/issues/edit/${issue.irNo}`} className="btn btn-primary">
+                    <Link to={`/issues/edit/${encodeURIComponent(issue.irNo)}`} className="btn btn-primary">
                         <FaEdit /> Edit Issue
                     </Link>
                 </div>
@@ -86,7 +66,7 @@ const IssueDetail = () => {
                     </div>
                     <div>
                         <span className="label">Issue Date</span>
-                        <span className="value">{new Date(issue.issueDate).toLocaleDateString()}</span>
+                        <span className="value">{formatDate(issue.issueDate)}</span>
                     </div>
                     <div>
                         <span className="label">Item Name</span>

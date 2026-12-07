@@ -1,39 +1,47 @@
 // backend/server.js
-const express = require('express');
+// Process entry point: validates the environment, connects to MongoDB and
+// only then starts listening.
 const mongoose = require('mongoose');
-const cors = require('cors');
-require('dotenv').config();
+const { config, assertServerEnv } = require('./config');
+const { createApp } = require('./app');
+const { ensureBootstrapAdmin } = require('./services/bootstrapAdmin');
 
-const app = express();
+assertServerEnv();
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+const app = createApp();
+let server;
 
-// Routes
-const complaintRoutes = require('./routes/complaints');
-const issueRoutes = require('./routes/issues');
-const purchaseRoutes = require('./routes/purchases');
-const scrapRoutes = require('./routes/scraps');
-const stockRoutes = require('./routes/stock');
-const dashboardRoutes = require('./routes/dashboard');
+mongoose.connect(config.mongoUri, { serverSelectionTimeoutMS: 10000 })
+    .then(async () => {
+        console.log('MongoDB connected successfully');
+        await ensureBootstrapAdmin();
+        server = app.listen(config.port, () => {
+            console.log(`Server running on port ${config.port}`);
+        });
+    })
+    .catch((err) => {
+        console.error('Failed to start server:', err.message);
+        process.exit(1);
+    });
 
-app.use('/api/complaints', complaintRoutes);
-app.use('/api/issues', issueRoutes);
-app.use('/api/purchases', purchaseRoutes);
-app.use('/api/scraps', scrapRoutes);
-app.use('/api/stock', stockRoutes);
-app.use('/api/dashboard', dashboardRoutes);
+function shutdown(signal) {
+    console.log(`${signal} received, shutting down`);
+    const closeDatabase = () => {
+        mongoose.connection.close(false)
+            .then(() => process.exit(0))
+            .catch(() => process.exit(1));
+    };
+    if (server) {
+        server.close(closeDatabase);
+        // Do not wait forever for keep-alive connections.
+        setTimeout(() => process.exit(1), 10000).unref();
+    } else {
+        closeDatabase();
+    }
+}
 
-// MongoDB Connection
-mongoose.connect(process.env.MONGODB_URI, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true,
-})
-    .then(() => console.log('MongoDB connected successfully'))
-    .catch((err) => console.error('MongoDB connection error:', err));
-
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
 });

@@ -3,159 +3,204 @@ const express = require('express');
 const router = express.Router();
 const Purchase = require('../models/Purchase');
 const Counter = require('../models/Counter');
+const { TRADE_SECTIONS, UNITS, SOURCE_DOC_TYPES, ROLES } = require('../constants');
+const { AppError, asyncHandler } = require('../utils/errors');
+const { validateObject, queryString, MAX_SAFE_QUANTITY, MAX_SAFE_AMOUNT } = require('../utils/validate');
+const { nextSequence, formatDocNo, roundMoney } = require('../utils/counters');
+const { normalizeSourceReference } = require('../utils/sourceDocs');
+const { requireRole } = require('../middleware/auth');
+const { assertComplaintReferences } = require('../services/complaintRefs');
 
-// Get all purchases (optionally filter by sourceReference)
-router.get('/', async (req, res) => {
-    try {
-        const filter = {};
-        if (req.query.sourceRef) {
-            filter.sourceReference = req.query.sourceRef;
-            filter.sourceDocType = 'COMPLAINT';
-        }
-        const purchases = await Purchase.find(filter).sort({ createdAt: -1 });
-        res.json(purchases);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
+const ACTIVE = { isActive: { $ne: false } };
+
+const itemSchema = {
+    tradeSection: { type: 'enum', values: TRADE_SECTIONS },
+    itemName: { type: 'string', required: true, maxLength: 200 },
+    quantity: { type: 'number', required: true, positive: true, max: MAX_SAFE_QUANTITY },
+    unit: { type: 'enum', values: UNITS, required: true },
+    unitPrice: { type: 'number', min: 0, max: MAX_SAFE_AMOUNT, default: 0 },
+    location: { type: 'string', maxLength: 300, default: '' },
+    description: { type: 'string', maxLength: 2000, default: '' },
+    isStoreStockItem: { type: 'boolean' },
+    sourceDocType: { type: 'enum', values: SOURCE_DOC_TYPES },
+    sourceReference: { type: 'string', maxLength: 100, default: '' }
+};
+
+const bodySchema = {
+    purchaseDate: { type: 'date', required: true },
+    registerDate: { type: 'date' },
+    pageNo: { type: 'string', maxLength: 50, default: '' },
+    srNo: { type: 'string', maxLength: 50, default: '' },
+    billInvoiceNo: { type: 'string', maxLength: 100, default: '' },
+    tradeSection: { type: 'enum', values: TRADE_SECTIONS },
+    purchasedBy: { type: 'string', required: true, maxLength: 200 },
+    employeeSnNo: { type: 'string', maxLength: 50, default: '' },
+    jobNo: { type: 'string', maxLength: 100, default: '' },
+    expenseHead: { type: 'string', maxLength: 100, default: '' },
+    // Header-level fallbacks for clients that do not send per-item values.
+    isStoreStockItem: { type: 'boolean' },
+    sourceDocType: { type: 'enum', values: SOURCE_DOC_TYPES },
+    sourceReference: { type: 'string', maxLength: 100, default: '' },
+    remarks: { type: 'string', maxLength: 2000, default: '' },
+    items: { type: 'array', required: true, minLength: 1, maxLength: 200, itemSchema }
+};
+
+/**
+ * Resolve every line (trade, source document, store-stock flag) and compute
+ * all money server-side, so a client cannot dictate totals.
+ */
+function buildPurchase(data) {
+    const complaintRefs = [];
+
+    const items = data.items.map((item, index) => {
+        const tradeSection = item.tradeSection || data.tradeSection;
+        if (!tradeSection) throw new AppError(`items[${index}].tradeSection is required`, 400);
+
+        const hasOwnSource = !!item.sourceDocType;
+        const sourceDocType = hasOwnSource ? item.sourceDocType : data.sourceDocType;
+        if (!sourceDocType) throw new AppError(`items[${index}].sourceDocType is required`, 400);
+
+        const rawReference = hasOwnSource ? item.sourceReference : (item.sourceReference || data.sourceReference);
+        const sourceReference = normalizeSourceReference(sourceDocType, rawReference);
+        if (sourceDocType === 'COMPLAINT') complaintRefs.push(sourceReference);
+
+        const isStoreStockItem = item.isStoreStockItem !== undefined
+            ? item.isStoreStockItem
+            : (data.isStoreStockItem !== undefined ? data.isStoreStockItem : false);
+
+        return {
+            tradeSection,
+            itemName: item.itemName,
+            quantity: item.quantity,
+            unit: item.unit,
+            unitPrice: item.unitPrice,
+            total: roundMoney(item.quantity * item.unitPrice),
+            location: item.location,
+            description: item.description,
+            isStoreStockItem,
+            sourceDocType,
+            sourceReference
+        };
+    });
+
+    const first = items[0];
+    const purchase = {
+        purchaseDate: data.purchaseDate,
+        registerDate: data.registerDate || new Date(),
+        pageNo: data.pageNo,
+        srNo: data.srNo,
+        billInvoiceNo: data.billInvoiceNo,
+        items,
+        totalAmount: roundMoney(items.reduce((sum, item) => sum + item.total, 0)),
+        purchasedBy: data.purchasedBy,
+        employeeSnNo: data.employeeSnNo,
+        jobNo: data.jobNo,
+        expenseHead: data.expenseHead,
+        remarks: data.remarks,
+        // Legacy mirrors kept for older readers.
+        tradeSection: data.tradeSection || first.tradeSection,
+        isStoreStockItem: items.some(item => item.isStoreStockItem),
+        sourceDocType: data.sourceDocType || first.sourceDocType,
+        sourceReference: data.sourceReference || first.sourceReference
+    };
+
+    return { purchase, complaintRefs };
+}
+
+// Complaint references already stored on a purchase may be kept even after
+// the complaint is completed; only new or changed references are re-checked.
+function existingComplaintRefs(purchase) {
+    const refs = new Set();
+    if (purchase.sourceDocType === 'COMPLAINT' && purchase.sourceReference) refs.add(purchase.sourceReference);
+    for (const item of purchase.items || []) {
+        if (item.sourceDocType === 'COMPLAINT' && item.sourceReference) refs.add(item.sourceReference);
     }
-});
+    return refs;
+}
+
+// Get all purchases (optionally filter by complaint reference)
+router.get('/', asyncHandler(async (req, res) => {
+    const filter = { ...ACTIVE };
+    const sourceRef = queryString(req, 'sourceRef');
+    if (sourceRef !== undefined) {
+        filter.sourceReference = sourceRef;
+        filter.sourceDocType = 'COMPLAINT';
+    }
+    const purchases = await Purchase.find(filter).sort({ createdAt: -1 }).lean();
+    res.json(purchases);
+}));
 
 // Get single purchase
-router.get('/:id', async (req, res) => {
-    try {
-        const purchase = await Purchase.findOne({ cpNo: req.params.id });
-        if (!purchase) {
-            return res.status(404).json({ message: 'Purchase not found' });
-        }
-        res.json(purchase);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-});
+router.get('/:id', asyncHandler(async (req, res) => {
+    const purchase = await Purchase.findOne({ cpNo: req.params.id, ...ACTIVE }).lean();
+    if (!purchase) throw new AppError('Purchase not found', 404);
+    res.json(purchase);
+}));
 
 // Create purchase
-router.post('/', async (req, res) => {
-    try {
-        let counter = await Counter.findById('purchase');
-        if (!counter) {
-            counter = new Counter({ _id: 'purchase', seq: 0 });
-        }
-        counter.seq += 1;
-        await counter.save();
+router.post('/', asyncHandler(async (req, res) => {
+    const { purchase, complaintRefs } = buildPurchase(validateObject(req.body, bodySchema));
+    await assertComplaintReferences(complaintRefs);
 
-        const cpNo = `CP-${String(counter.seq).padStart(3, '0')}`;
-        const now = new Date();
+    const seq = await nextSequence(Counter, 'purchase');
+    const now = new Date();
 
-        const items = (req.body.items || []).map(item => ({
-            tradeSection: item.tradeSection || req.body.tradeSection || 'MASONRY',
-            itemName: item.itemName,
-            quantity: Number(item.quantity) || 0,
-            unit: item.unit || 'Pieces',
-            unitPrice: Number(item.unitPrice) || 0,
-            total: item.total || ((Number(item.quantity) || 0) * (Number(item.unitPrice) || 0)),
-            location: item.location || '',
-            description: item.description || '',
-            isStoreStockItem: item.isStoreStockItem !== undefined ? !!item.isStoreStockItem : true,
-            sourceDocType: item.sourceDocType || req.body.sourceDocType || 'ROUTINE_WORK',
-            sourceReference: (item.sourceDocType || req.body.sourceDocType) === 'ROUTINE_WORK' ? '' : (item.sourceReference || req.body.sourceReference || '').trim()
-        }));
+    const doc = new Purchase({
+        ...purchase,
+        cpNo: formatDocNo('CP-', seq),
+        createdBy: req.user.name,
+        createdAt: now,
+        modifiedBy: req.user.name,
+        modifiedAt: now
+    });
 
-        const totalAmount = items.reduce((sum, item) => sum + (item.total || 0), 0);
-
-        const purchase = new Purchase({
-            cpNo,
-            purchaseDate: req.body.purchaseDate || now,
-            registerDate: req.body.registerDate || now,
-            pageNo: req.body.pageNo || '',
-            srNo: req.body.srNo || '',
-            tradeSection: req.body.tradeSection || (items[0] ? items[0].tradeSection : 'MASONRY'),
-            billInvoiceNo: req.body.billInvoiceNo || '',
-            items,
-            totalAmount,
-            purchasedBy: req.body.purchasedBy,
-            employeeSnNo: req.body.employeeSnNo || '',
-            jobNo: req.body.jobNo || '',
-            expenseHead: req.body.expenseHead || '',
-            isStoreStockItem: items.some(i => i.isStoreStockItem),
-            sourceDocType: req.body.sourceDocType || (items[0] ? items[0].sourceDocType : 'ROUTINE_WORK'),
-            sourceReference: req.body.sourceReference || (items[0] ? items[0].sourceReference : ''),
-            remarks: req.body.remarks || '',
-            createdBy: 'Admin',
-            createdAt: now,
-            modifiedBy: 'Admin',
-            modifiedAt: now,
-            isActive: true
-        });
-
-        await purchase.save();
-        res.status(201).json(purchase);
-    } catch (error) {
-        res.status(400).json({ message: error.message });
-    }
-});
+    await doc.save();
+    res.status(201).json(doc);
+}));
 
 // Update purchase
-router.put('/:id', async (req, res) => {
-    try {
-        const purchase = await Purchase.findOne({ cpNo: req.params.id });
-        if (!purchase) {
-            return res.status(404).json({ message: 'Purchase not found' });
-        }
+router.put('/:id', asyncHandler(async (req, res) => {
+    const doc = await Purchase.findOne({ cpNo: req.params.id, ...ACTIVE });
+    if (!doc) throw new AppError('Purchase not found', 404);
 
-        const items = req.body.items ? req.body.items.map(item => ({
-            tradeSection: item.tradeSection || req.body.tradeSection || 'MASONRY',
-            itemName: item.itemName,
-            quantity: Number(item.quantity) || 0,
-            unit: item.unit || 'Pieces',
-            unitPrice: Number(item.unitPrice) || 0,
-            total: item.total || ((Number(item.quantity) || 0) * (Number(item.unitPrice) || 0)),
-            location: item.location || '',
-            description: item.description || '',
-            isStoreStockItem: item.isStoreStockItem !== undefined ? !!item.isStoreStockItem : true,
-            sourceDocType: item.sourceDocType || 'ROUTINE_WORK',
-            sourceReference: item.sourceDocType === 'ROUTINE_WORK' ? '' : (item.sourceReference || '').trim()
-        })) : purchase.items;
+    const { purchase, complaintRefs } = buildPurchase(validateObject(req.body, bodySchema));
+    const known = existingComplaintRefs(doc);
+    await assertComplaintReferences(complaintRefs.filter(ref => !known.has(ref)));
 
-        const totalAmount = items.reduce((sum, item) => sum + (item.total || 0), 0);
+    Object.assign(doc, purchase, { modifiedBy: req.user.name, modifiedAt: new Date() });
 
-        Object.assign(purchase, {
-            purchaseDate: req.body.purchaseDate || purchase.purchaseDate,
-            registerDate: req.body.registerDate || purchase.registerDate,
-            pageNo: req.body.pageNo !== undefined ? req.body.pageNo : purchase.pageNo,
-            srNo: req.body.srNo !== undefined ? req.body.srNo : purchase.srNo,
-            tradeSection: req.body.tradeSection || purchase.tradeSection,
-            billInvoiceNo: req.body.billInvoiceNo !== undefined ? req.body.billInvoiceNo : purchase.billInvoiceNo,
-            items,
-            totalAmount,
-            purchasedBy: req.body.purchasedBy || purchase.purchasedBy,
-            employeeSnNo: req.body.employeeSnNo !== undefined ? req.body.employeeSnNo : purchase.employeeSnNo,
-            jobNo: req.body.jobNo !== undefined ? req.body.jobNo : purchase.jobNo,
-            expenseHead: req.body.expenseHead !== undefined ? req.body.expenseHead : purchase.expenseHead,
-            isStoreStockItem: items.some(i => i.isStoreStockItem),
-            sourceDocType: req.body.sourceDocType || purchase.sourceDocType,
-            sourceReference: req.body.sourceReference !== undefined ? req.body.sourceReference : purchase.sourceReference,
-            remarks: req.body.remarks !== undefined ? req.body.remarks : purchase.remarks,
-            modifiedBy: 'Admin',
-            modifiedAt: new Date()
-        });
+    await doc.save();
+    res.json(doc);
+}));
 
-        await purchase.save();
-        res.json(purchase);
-    } catch (error) {
-        res.status(400).json({ message: error.message });
-    }
-});
+// Delete purchase (soft)
+router.delete('/:id', requireRole(ROLES.ADMIN), asyncHandler(async (req, res) => {
+    const doc = await Purchase.findOne({ cpNo: req.params.id, ...ACTIVE });
+    if (!doc) throw new AppError('Purchase not found', 404);
 
-// Delete purchase
-router.delete('/:id', async (req, res) => {
-    try {
-        const purchase = await Purchase.findOneAndDelete({ cpNo: req.params.id });
-        if (!purchase) {
-            return res.status(404).json({ message: 'Purchase not found' });
-        }
-        res.json({ message: 'Purchase deleted' });
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-});
+    doc.isActive = false;
+    doc.deletedAt = new Date();
+    doc.deletedBy = req.user.name;
+    doc.modifiedBy = req.user.name;
+    doc.modifiedAt = new Date();
+    await doc.save();
+
+    res.json({ message: 'Purchase deleted' });
+}));
+
+// Restore a soft-deleted purchase
+router.post('/:id/restore', requireRole(ROLES.ADMIN), asyncHandler(async (req, res) => {
+    const doc = await Purchase.findOne({ cpNo: req.params.id, isActive: false });
+    if (!doc) throw new AppError('Deleted purchase not found', 404);
+
+    doc.isActive = true;
+    doc.deletedAt = undefined;
+    doc.deletedBy = undefined;
+    doc.modifiedBy = req.user.name;
+    doc.modifiedAt = new Date();
+    await doc.save();
+
+    res.json(doc);
+}));
 
 module.exports = router;

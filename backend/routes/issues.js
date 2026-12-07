@@ -3,174 +3,174 @@ const express = require('express');
 const router = express.Router();
 const Issue = require('../models/Issue');
 const Counter = require('../models/Counter');
+const { TRADE_SECTIONS, UNITS, SOURCE_DOC_TYPES, ROLES } = require('../constants');
+const { AppError, asyncHandler } = require('../utils/errors');
+const { validateObject, queryString, MAX_SAFE_QUANTITY } = require('../utils/validate');
+const { nextSequence, formatDocNo } = require('../utils/counters');
+const { normalizeSourceReference } = require('../utils/sourceDocs');
+const { requireRole } = require('../middleware/auth');
+const { assertComplaintReferences } = require('../services/complaintRefs');
+const { getAvailableStock } = require('../services/stockData');
 
-// Get all issues (optionally filter by sourceReference)
-router.get('/', async (req, res) => {
-    try {
-        const filter = {};
-        if (req.query.sourceRef) {
-            filter.sourceReference = req.query.sourceRef;
-            filter.sourceDocType = 'COMPLAINT';
-        }
-        const issues = await Issue.find(filter).sort({ createdAt: -1 });
-        res.json(issues);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
+const ACTIVE = { isActive: { $ne: false } };
+
+const bodySchema = {
+    issueDate: { type: 'date', required: true },
+    tradeSection: { type: 'enum', values: TRADE_SECTIONS, required: true },
+    itemId: { type: 'string', maxLength: 300, default: '' },
+    itemName: { type: 'string', required: true, maxLength: 200 },
+    issuedQuantity: { type: 'number', min: 0, max: MAX_SAFE_QUANTITY, default: 0 },
+    returnQuantity: { type: 'number', min: 0, max: MAX_SAFE_QUANTITY, default: 0 },
+    unit: { type: 'enum', values: UNITS, required: true },
+    returnUnit: { type: 'enum', values: UNITS },
+    vehicleNo: { type: 'string', maxLength: 50, default: '' },
+    description: { type: 'string', maxLength: 2000, default: '' },
+    issuedTo: { type: 'string', required: true, maxLength: 200 },
+    issuedBy: { type: 'string', maxLength: 200, default: 'Store Keeper' },
+    station: { type: 'string', maxLength: 200, default: '' },
+    location: { type: 'string', maxLength: 300, default: '' },
+    sourceDocType: { type: 'enum', values: SOURCE_DOC_TYPES, required: true },
+    sourceReference: { type: 'string', maxLength: 100, default: '' },
+    remarks: { type: 'string', maxLength: 2000, default: '' }
+};
+
+// Rules that hold for both create and update.
+function validateIssue(data) {
+    if (data.issuedQuantity <= 0 && data.returnQuantity <= 0) {
+        throw new AppError('Either Issued Quantity or Return Quantity must be greater than 0.', 400);
     }
-});
+
+    const returnUnit = data.returnUnit || data.unit;
+    if (data.returnQuantity > 0 && returnUnit !== data.unit) {
+        throw new AppError(
+            'Return unit must match the issued unit. Record a return in another unit as its own entry.',
+            400
+        );
+    }
+    data.returnUnit = returnUnit;
+    data.sourceReference = normalizeSourceReference(data.sourceDocType, data.sourceReference);
+    return data;
+}
+
+// Never let an issue take the store below zero.
+async function assertStockAvailable(data, excludeIrNo) {
+    if (data.issuedQuantity <= 0) return;
+    const available = await getAvailableStock({
+        tradeSection: data.tradeSection,
+        itemName: data.itemName,
+        unit: data.unit,
+        excludeIrNo
+    });
+    if (data.issuedQuantity > available) {
+        throw new AppError(
+            `Insufficient stock for ${data.itemName}: ${available} ${data.unit} available, ` +
+            `${data.issuedQuantity} ${data.unit} requested.`,
+            400
+        );
+    }
+}
+
+// Get all issues (optionally filter by complaint reference)
+router.get('/', asyncHandler(async (req, res) => {
+    const filter = { ...ACTIVE };
+    const sourceRef = queryString(req, 'sourceRef');
+    if (sourceRef !== undefined) {
+        filter.sourceReference = sourceRef;
+        filter.sourceDocType = 'COMPLAINT';
+    }
+    const issues = await Issue.find(filter).sort({ createdAt: -1 }).lean();
+    res.json(issues);
+}));
 
 // Get single issue
-router.get('/:id', async (req, res) => {
-    try {
-        const issue = await Issue.findOne({ irNo: req.params.id });
-        if (!issue) {
-            return res.status(404).json({ message: 'Issue not found' });
-        }
-        res.json(issue);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-});
+router.get('/:id', asyncHandler(async (req, res) => {
+    const issue = await Issue.findOne({ irNo: req.params.id, ...ACTIVE }).lean();
+    if (!issue) throw new AppError('Issue not found', 404);
+    res.json(issue);
+}));
 
 // Create issue
-router.post('/', async (req, res) => {
-    try {
-        const { sourceDocType, sourceReference } = req.body;
+router.post('/', asyncHandler(async (req, res) => {
+    const data = validateIssue(validateObject(req.body, bodySchema));
 
-        // Validate source document
-        if (!sourceDocType) {
-            return res.status(400).json({ message: 'Source document type is required.' });
-        }
-
-        // COMPLAINT source: validate complaint exists and is Open
-        if (sourceDocType === 'COMPLAINT') {
-            if (!sourceReference || !sourceReference.trim()) {
-                return res.status(400).json({ message: 'Complaint reference is required when source is COMPLAINT.' });
-            }
-            const Complaint = require('../models/Complaint');
-            const complaint = await Complaint.findOne({ id: sourceReference.trim() });
-            if (!complaint) {
-                return res.status(400).json({ message: `Complaint '${sourceReference}' does not exist.` });
-            }
-            if (complaint.status !== 'Open') {
-                return res.status(400).json({ message: `Complaint '${sourceReference}' is not Open. Only Open complaints can be referenced.` });
-            }
-        }
-
-        // Non-ROUTINE_WORK and non-COMPLAINT sources require a reference
-        if (sourceDocType !== 'ROUTINE_WORK' && sourceDocType !== 'COMPLAINT') {
-            if (!sourceReference || !sourceReference.trim()) {
-                return res.status(400).json({ message: 'A reference number is required for this source document type.' });
-            }
-        }
-
-        let counter = await Counter.findById('issue');
-        if (!counter) {
-            counter = new Counter({ _id: 'issue', seq: 0 });
-        }
-        counter.seq += 1;
-        await counter.save();
-
-        const irNo = `IR-${String(counter.seq).padStart(3, '0')}`;
-        const now = new Date();
-
-        const issue = new Issue({
-            irNo,
-            issueDate: req.body.issueDate,
-            tradeSection: req.body.tradeSection,
-            itemId: req.body.itemId,
-            itemName: req.body.itemName,
-            quantity: req.body.issuedQuantity || req.body.quantity || 0,
-            issuedQuantity: req.body.issuedQuantity !== undefined ? req.body.issuedQuantity : (req.body.quantity || 0),
-            returnQuantity: req.body.returnQuantity || 0,
-            unit: req.body.unit,
-            returnUnit: req.body.returnUnit || req.body.unit,
-            vehicleNo: req.body.vehicleNo || '',
-            description: req.body.description || '',
-            issuedTo: req.body.issuedTo,
-            issuedBy: req.body.issuedBy || 'Store Keeper',
-            station: req.body.station || '',
-            location: req.body.location || '',
-            isSiteReturn: req.body.isSiteReturn === true,
-            sourceDocType,
-            sourceReference: sourceDocType === 'ROUTINE_WORK' ? '' : (sourceReference || '').trim(),
-            remarks: req.body.remarks || '',
-            createdBy: 'Admin',
-            createdAt: now,
-            modifiedBy: 'Admin',
-            modifiedAt: now,
-            isActive: true
-        });
-
-        await issue.save();
-        res.status(201).json(issue);
-    } catch (error) {
-        res.status(400).json({ message: error.message });
+    if (data.sourceDocType === 'COMPLAINT') {
+        await assertComplaintReferences([data.sourceReference]);
     }
-});
+    await assertStockAvailable(data);
+
+    const seq = await nextSequence(Counter, 'issue');
+    const now = new Date();
+
+    const issue = new Issue({
+        ...data,
+        irNo: formatDocNo('IR-', seq),
+        // Legacy mirrors.
+        quantity: data.issuedQuantity,
+        isSiteReturn: data.returnQuantity > 0 && data.issuedQuantity === 0,
+        createdBy: req.user.name,
+        createdAt: now,
+        modifiedBy: req.user.name,
+        modifiedAt: now
+    });
+
+    await issue.save();
+    res.status(201).json(issue);
+}));
 
 // Update issue
-router.put('/:id', async (req, res) => {
-    try {
-        const issue = await Issue.findOne({ irNo: req.params.id });
-        if (!issue) {
-            return res.status(404).json({ message: 'Issue not found' });
-        }
+router.put('/:id', asyncHandler(async (req, res) => {
+    const issue = await Issue.findOne({ irNo: req.params.id, ...ACTIVE });
+    if (!issue) throw new AppError('Issue not found', 404);
 
-        // Validate if source is changing to COMPLAINT
-        if (req.body.sourceDocType === 'COMPLAINT' && req.body.sourceReference) {
-            const Complaint = require('../models/Complaint');
-            const complaint = await Complaint.findOne({ id: req.body.sourceReference.trim() });
-            if (!complaint) {
-                return res.status(400).json({ message: `Complaint '${req.body.sourceReference}' does not exist.` });
-            }
-            if (complaint.status !== 'Open') {
-                return res.status(400).json({ message: `Complaint '${req.body.sourceReference}' is not Open.` });
-            }
-        }
+    const data = validateIssue(validateObject(req.body, bodySchema));
 
-        Object.assign(issue, {
-            issueDate: req.body.issueDate || issue.issueDate,
-            tradeSection: req.body.tradeSection || issue.tradeSection,
-            itemId: req.body.itemId || issue.itemId,
-            itemName: req.body.itemName || issue.itemName,
-            quantity: req.body.issuedQuantity !== undefined ? req.body.issuedQuantity : (req.body.quantity || issue.quantity),
-            issuedQuantity: req.body.issuedQuantity !== undefined ? req.body.issuedQuantity : issue.issuedQuantity,
-            returnQuantity: req.body.returnQuantity !== undefined ? req.body.returnQuantity : issue.returnQuantity,
-            unit: req.body.unit || issue.unit,
-            returnUnit: req.body.returnUnit || issue.returnUnit,
-            vehicleNo: req.body.vehicleNo !== undefined ? req.body.vehicleNo : issue.vehicleNo,
-            description: req.body.description !== undefined ? req.body.description : issue.description,
-            issuedTo: req.body.issuedTo || issue.issuedTo,
-            issuedBy: req.body.issuedBy || issue.issuedBy,
-            station: req.body.station !== undefined ? req.body.station : issue.station,
-            location: req.body.location !== undefined ? req.body.location : issue.location,
-            isSiteReturn: req.body.isSiteReturn !== undefined ? req.body.isSiteReturn : issue.isSiteReturn,
-            sourceDocType: req.body.sourceDocType || issue.sourceDocType,
-            sourceReference: req.body.sourceDocType === 'ROUTINE_WORK' ? '' : (req.body.sourceReference || issue.sourceReference),
-            remarks: req.body.remarks !== undefined ? req.body.remarks : issue.remarks,
-            modifiedBy: 'Admin',
-            modifiedAt: new Date()
-        });
-
-        await issue.save();
-        res.json(issue);
-    } catch (error) {
-        res.status(400).json({ message: error.message });
+    // A complaint that has since been completed may keep an existing link,
+    // but a new or changed link must point at an Open complaint.
+    const linkUnchanged = issue.sourceDocType === 'COMPLAINT' && issue.sourceReference === data.sourceReference;
+    if (data.sourceDocType === 'COMPLAINT' && !linkUnchanged) {
+        await assertComplaintReferences([data.sourceReference]);
     }
-});
+    await assertStockAvailable(data, issue.irNo);
 
-// Delete issue
-router.delete('/:id', async (req, res) => {
-    try {
-        const issue = await Issue.findOneAndDelete({ irNo: req.params.id });
-        if (!issue) {
-            return res.status(404).json({ message: 'Issue not found' });
-        }
-        res.json({ message: 'Issue deleted' });
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-});
+    Object.assign(issue, data, {
+        quantity: data.issuedQuantity,
+        isSiteReturn: data.returnQuantity > 0 && data.issuedQuantity === 0,
+        modifiedBy: req.user.name,
+        modifiedAt: new Date()
+    });
+
+    await issue.save();
+    res.json(issue);
+}));
+
+// Delete issue (soft)
+router.delete('/:id', requireRole(ROLES.ADMIN), asyncHandler(async (req, res) => {
+    const issue = await Issue.findOne({ irNo: req.params.id, ...ACTIVE });
+    if (!issue) throw new AppError('Issue not found', 404);
+
+    issue.isActive = false;
+    issue.deletedAt = new Date();
+    issue.deletedBy = req.user.name;
+    issue.modifiedBy = req.user.name;
+    issue.modifiedAt = new Date();
+    await issue.save();
+
+    res.json({ message: 'Issue deleted' });
+}));
+
+// Restore a soft-deleted issue
+router.post('/:id/restore', requireRole(ROLES.ADMIN), asyncHandler(async (req, res) => {
+    const issue = await Issue.findOne({ irNo: req.params.id, isActive: false });
+    if (!issue) throw new AppError('Deleted issue not found', 404);
+
+    issue.isActive = true;
+    issue.deletedAt = undefined;
+    issue.deletedBy = undefined;
+    issue.modifiedBy = req.user.name;
+    issue.modifiedAt = new Date();
+    await issue.save();
+
+    res.json(issue);
+}));
 
 module.exports = router;

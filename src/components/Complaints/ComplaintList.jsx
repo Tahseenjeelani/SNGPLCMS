@@ -1,38 +1,24 @@
 // src/components/Complaints/ComplaintList.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { FaPlus, FaEdit, FaEye, FaTrash, FaSearch, FaCheckCircle, FaClock } from 'react-icons/fa';
+import { FaPlus, FaEdit, FaEye, FaTrash, FaSearch, FaCheckCircle, FaClock, FaSync } from 'react-icons/fa';
+import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { useAuth } from '../../context/AuthContext';
+import { formatDate } from '../../utils/format';
 import './Complaints.css';
 
 const ComplaintList = () => {
-    const [complaints, setComplaints] = useState([]);
-    const [filteredComplaints, setFilteredComplaints] = useState([]);
+    const { user } = useAuth();
+    const { data, loading, error, reload } = useApiResource(() => api.getComplaints(), []);
+    const complaints = useMemo(() => data || [], [data]);
+
     const [searchTerm, setSearchTerm] = useState('');
     const [statusFilter, setStatusFilter] = useState('ALL');
-    const [loading, setLoading] = useState(true);
+    const [actionError, setActionError] = useState('');
 
-    useEffect(() => {
-        loadComplaints();
-    }, []);
-
-    useEffect(() => {
-        filterComplaints();
-    }, [complaints, searchTerm, statusFilter]);
-
-    const loadComplaints = () => {
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData'));
-            const list = data?.complaints || [];
-            setComplaints(list);
-        } catch (error) {
-            console.error('Error loading complaints:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const filterComplaints = () => {
-        let filtered = [...complaints];
+    const filteredComplaints = useMemo(() => {
+        let filtered = complaints;
 
         if (searchTerm.trim()) {
             const term = searchTerm.toLowerCase();
@@ -49,30 +35,23 @@ const ComplaintList = () => {
             filtered = filtered.filter(c => c.status === statusFilter);
         }
 
-        setFilteredComplaints(filtered);
-    };
+        return filtered;
+    }, [complaints, searchTerm, statusFilter]);
 
-    const handleDelete = (id) => {
+    const handleDelete = async (id) => {
         if (!window.confirm('Delete this complaint? This cannot be undone.')) return;
+        setActionError('');
         try {
-            const data = JSON.parse(localStorage.getItem('snglData'));
-            data.complaints = data.complaints.filter(c => c.id !== id);
-            localStorage.setItem('snglData', JSON.stringify(data));
-            loadComplaints();
-        } catch (error) {
-            console.error('Error deleting complaint:', error);
-            alert('Error deleting complaint');
+            await api.deleteComplaint(id);
+            reload();
+        } catch (err) {
+            setActionError(err.message || 'Could not delete the complaint.');
         }
-    };
-
-    const formatDate = (d) => {
-        if (!d) return '—';
-        try { return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); }
-        catch { return d; }
     };
 
     const openCount = complaints.filter(c => c.status === 'Open').length;
     const completedCount = complaints.filter(c => c.status === 'Completed').length;
+    const canDelete = user?.role === 'admin';
 
     if (loading) return <div className="loading">Loading complaints...</div>;
 
@@ -99,6 +78,16 @@ const ComplaintList = () => {
                 </div>
             </div>
 
+            {error && (
+                <div className="alert alert-danger">
+                    {error}{' '}
+                    <button type="button" className="btn btn-outline btn-sm" onClick={reload} style={{ marginLeft: '12px' }}>
+                        <FaSync /> Retry
+                    </button>
+                </div>
+            )}
+            {actionError && <div className="alert alert-danger">{actionError}</div>}
+
             <div className="card">
                 {/* Search & Filter Bar */}
                 <div className="search-bar">
@@ -121,8 +110,8 @@ const ComplaintList = () => {
                         <option value="Open">Open</option>
                         <option value="Completed">Completed</option>
                     </select>
-                    <button className="btn btn-outline" onClick={loadComplaints}>
-                        Refresh
+                    <button type="button" className="btn btn-outline" onClick={reload}>
+                        <FaSync /> Refresh
                     </button>
                 </div>
 
@@ -183,13 +172,16 @@ const ComplaintList = () => {
                                                 >
                                                     <FaEdit />
                                                 </Link>
-                                                <button
-                                                    onClick={() => handleDelete(complaint.id)}
-                                                    className="btn btn-danger btn-sm"
-                                                    title="Delete"
-                                                >
-                                                    <FaTrash />
-                                                </button>
+                                                {canDelete && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDelete(complaint.id)}
+                                                        className="btn btn-danger btn-sm"
+                                                        title="Delete"
+                                                    >
+                                                        <FaTrash />
+                                                    </button>
+                                                )}
                                             </div>
                                         </td>
                                     </tr>

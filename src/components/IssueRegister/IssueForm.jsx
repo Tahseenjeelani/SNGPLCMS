@@ -1,186 +1,133 @@
 // src/components/IssueRegister/IssueForm.jsx
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { FaSave, FaTimes, FaInfoCircle } from 'react-icons/fa';
-import { TRADE_SECTIONS, UNITS, SOURCE_DOC_TYPES, STATIONS, getSourceDocConfig } from '../../data/preDefinedLists';
+import { FaArrowLeft, FaSave, FaTimes, FaInfoCircle, FaSync } from 'react-icons/fa';
+import { TRADE_SECTIONS, SOURCE_DOC_TYPES, STATIONS, getSourceDocConfig } from '../../data/preDefinedLists';
 import { api } from '../../services/api';
+import { useApiResource } from '../../hooks/useApiResource';
+import { todayInputDate, toInputDate } from '../../utils/format';
+import { issuedQuantityOf } from '../../utils/registerFields';
+import { stockKey } from '../../utils/stockKey';
+
+const emptyForm = () => ({
+    issueDate: todayInputDate(),
+    tradeSection: TRADE_SECTIONS[0].value,
+    itemKey: '',
+    itemName: '',
+    unit: 'Pieces',
+    issuedQuantity: 1,
+    returnQuantity: 0,
+    vehicleNo: '',
+    description: '',
+    issuedTo: '',
+    issuedBy: 'Store Keeper',
+    station: STATIONS[0] || 'Wah Terminal',
+    location: '',
+    sourceDocType: 'COMPLAINT',
+    sourceReference: '',
+    remarks: ''
+});
 
 const IssueForm = () => {
     const navigate = useNavigate();
     const { id } = useParams();
     const isEdit = !!id;
 
-    const [formData, setFormData] = useState({
-        issueDate: new Date().toISOString().split('T')[0],
-        tradeSection: 'MASONRY',
-        itemId: '',
-        itemName: '',
-        issuedQuantity: 1,
-        unit: 'Pieces',
-        returnQuantity: 0,
-        returnUnit: 'Pieces',
-        vehicleNo: '',
-        description: '',
-        issuedTo: '',
-        issuedBy: 'Store Keeper',
-        station: STATIONS[0] || 'Wah Terminal',
-        location: '',
-        sourceDocType: 'COMPLAINT',
-        sourceReference: '',
-        remarks: ''
-    });
-
-    const [allStockItems, setAllStockItems] = useState([]);
-    const [openComplaints, setOpenComplaints] = useState([]);
-    const [loading, setLoading] = useState(false);
+    const [formData, setFormData] = useState(emptyForm);
+    const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
 
-    const sourceConfig = getSourceDocConfig(formData.sourceDocType);
+    // The item list is the Stock Register itself, so the balance shown here is
+    // exactly the balance the API will check against.
+    const {
+        data: stockData,
+        loading: stockLoading,
+        error: stockError,
+        reload: reloadStock
+    } = useApiResource(() => api.getStock(), []);
+    const {
+        data: complaintsData,
+        error: complaintsError,
+        reload: reloadComplaints
+    } = useApiResource(() => api.getOpenComplaints(), []);
+    const {
+        data: issue,
+        loading: issueLoading,
+        error: issueError
+    } = useApiResource(() => (isEdit ? api.getIssue(id) : Promise.resolve(null)), [id]);
+
+    const stockRows = useMemo(() => stockData || [], [stockData]);
+    const openComplaints = useMemo(() => complaintsData || [], [complaintsData]);
 
     useEffect(() => {
-        loadStockItems();
-        loadOpenComplaints();
-        if (isEdit) loadIssue();
-    }, [id]);
+        if (!issue) return;
+        setFormData({
+            issueDate: toInputDate(issue.issueDate),
+            tradeSection: issue.tradeSection || TRADE_SECTIONS[0].value,
+            // Always the register's own key, so entries saved with the old
+            // "TRADE_name" id still select the right row.
+            itemKey: stockKey(issue.tradeSection, issue.itemName, issue.unit),
+            itemName: issue.itemName || '',
+            unit: issue.unit || 'Pieces',
+            issuedQuantity: issuedQuantityOf(issue),
+            returnQuantity: Number(issue.returnQuantity) || 0,
+            vehicleNo: issue.vehicleNo || '',
+            description: issue.description || '',
+            issuedTo: issue.issuedTo || '',
+            issuedBy: issue.issuedBy || 'Store Keeper',
+            station: issue.station || STATIONS[0],
+            location: issue.location || '',
+            sourceDocType: issue.sourceDocType || 'ROUTINE_WORK',
+            sourceReference: issue.sourceReference || '',
+            remarks: issue.remarks || ''
+        });
+    }, [issue]);
 
-    const loadStockItems = () => {
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData')) || {};
-            const issues = (data.issues || []).filter(i => i.isActive !== false);
-            const purchases = (data.purchases || []).filter(p => p.isActive !== false);
-            const manualStocks = (data.manualStocks || []);
-
-            const itemMap = {};
-
-            // 1. Inflows from Cash Purchases
-            purchases.forEach(p => {
-                const trade = p.tradeSection || 'MASONRY';
-                (p.items || []).forEach(item => {
-                    const isStoreStock = item.isStoreStockItem !== undefined ? item.isStoreStockItem : p.isStoreStockItem;
-                    if (isStoreStock) {
-                        const name = (item.itemName || '').trim();
-                        if (!name) return;
-                        const key = `${trade}_${name.toLowerCase()}`;
-                        if (!itemMap[key]) {
-                            itemMap[key] = {
-                                itemId: key,
-                                itemName: name,
-                                tradeSection: trade,
-                                unit: item.unit || 'Pieces',
-                                currentStock: 0
-                            };
-                        }
-                        itemMap[key].currentStock += Number(item.quantity) || 0;
-                    }
-                });
-            });
-
-            // 2. Manual stock entries
-            manualStocks.forEach(m => {
-                const trade = m.tradeSection || 'MASONRY';
-                const name = (m.itemName || '').trim();
-                if (!name) return;
-                const key = `${trade}_${name.toLowerCase()}`;
-                if (!itemMap[key]) {
-                    itemMap[key] = {
-                        itemId: key,
-                        itemName: name,
-                        tradeSection: trade,
-                        unit: m.unit || 'Pieces',
-                        currentStock: 0
-                    };
-                }
-                itemMap[key].currentStock += Number(m.quantity) || 0;
-            });
-
-            // 3. Issues & Returns
-            issues.forEach(iss => {
-                const trade = iss.tradeSection || 'MASONRY';
-                const name = (iss.itemName || '').trim();
-                if (!name) return;
-                const key = `${trade}_${name.toLowerCase()}`;
-                if (!itemMap[key]) {
-                    itemMap[key] = {
-                        itemId: key,
-                        itemName: name,
-                        tradeSection: trade,
-                        unit: iss.unit || 'Pieces',
-                        currentStock: 0
-                    };
-                }
-                const issuedQty = Number(iss.issuedQuantity !== undefined ? iss.issuedQuantity : (iss.isSiteReturn ? 0 : iss.quantity)) || 0;
-                const returnQty = Number(iss.returnQuantity !== undefined ? iss.returnQuantity : (iss.isSiteReturn ? iss.quantity : 0)) || 0;
-                itemMap[key].currentStock += (returnQty - issuedQty);
-            });
-
-            setAllStockItems(Object.values(itemMap));
-        } catch (e) {
-            console.error('Error loading stock items:', e);
+    const itemOptions = useMemo(() => {
+        const rows = stockRows.filter(row => row.tradeSection === formData.tradeSection);
+        if (formData.itemKey && !rows.some(row => row.key === formData.itemKey)) {
+            // The stored entry names an item that is not in the register.
+            return [{
+                key: formData.itemKey,
+                itemName: formData.itemName,
+                unit: formData.unit,
+                currentBalance: 0,
+                missing: true
+            }, ...rows];
         }
-    };
+        return rows;
+    }, [stockRows, formData.tradeSection, formData.itemKey, formData.itemName, formData.unit]);
 
-    const loadOpenComplaints = useCallback(async () => {
-        try {
-            const complaints = await api.getOpenComplaints();
-            if (Array.isArray(complaints)) {
-                setOpenComplaints(complaints);
-                return;
-            }
-        } catch (_) {}
-
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData'));
-            const open = (data?.complaints || []).filter(c => c.status === 'Open');
-            setOpenComplaints(open);
-        } catch (e) {
-            console.error('Error loading open complaints:', e);
-        }
-    }, []);
-
-    const loadIssue = async () => {
-        let issue = null;
-        try {
-            issue = await api.getIssue(id);
-        } catch (_) {}
-
-        if (!issue || !issue.irNo) {
-            try {
-                const data = JSON.parse(localStorage.getItem('snglData'));
-                issue = (data?.issues || []).find(i => i.irNo === id);
-            } catch (e) {
-                console.error('Error loading issue:', e);
-            }
-        }
-
-        if (issue) {
-            setFormData({
-                issueDate: issue.issueDate ? new Date(issue.issueDate).toISOString().split('T')[0] : new Date().toISOString().split('T')[0],
-                tradeSection: issue.tradeSection || 'MASONRY',
-                itemId: issue.itemId || '',
-                itemName: issue.itemName || '',
-                issuedQuantity: issue.issuedQuantity !== undefined ? issue.issuedQuantity : (issue.isSiteReturn ? 0 : issue.quantity || 0),
-                unit: issue.unit || 'Pieces',
-                returnQuantity: issue.returnQuantity !== undefined ? issue.returnQuantity : (issue.isSiteReturn ? issue.quantity || 0 : 0),
-                returnUnit: issue.returnUnit || issue.unit || 'Pieces',
-                vehicleNo: issue.vehicleNo || '',
-                description: issue.description || '',
-                issuedTo: issue.issuedTo || '',
-                issuedBy: issue.issuedBy || 'Store Keeper',
-                station: issue.station || STATIONS[0],
-                location: issue.location || '',
-                sourceDocType: issue.sourceDocType || 'COMPLAINT',
-                sourceReference: issue.sourceReference || '',
-                remarks: issue.remarks || ''
-            });
-        }
-    };
-
-    const availableItems = allStockItems.filter(item =>
-        item.tradeSection === formData.tradeSection &&
-        (item.currentStock > 0 || item.itemId === formData.itemId)
+    const selectedRow = useMemo(
+        () => itemOptions.find(row => row.key === formData.itemKey) || null,
+        [itemOptions, formData.itemKey]
     );
 
-    const selectedStockItem = allStockItems.find(s => s.itemId === formData.itemId || (s.itemName.toLowerCase() === formData.itemName.toLowerCase() && s.tradeSection === formData.tradeSection));
+    // What the API will allow: the register balance, plus this entry's own
+    // issued quantity when editing (the API excludes the entry being edited).
+    const available = useMemo(() => {
+        if (!selectedRow) return 0;
+        let balance = selectedRow.currentBalance;
+        if (isEdit && issue && stockKey(issue.tradeSection, issue.itemName, issue.unit) === selectedRow.key) {
+            balance += issuedQuantityOf(issue);
+        }
+        return balance;
+    }, [selectedRow, isEdit, issue]);
+
+    // Keep a reference to a complaint that is no longer Open selectable while
+    // editing; the API allows an existing link to be kept.
+    const complaintOptions = useMemo(() => {
+        if (
+            formData.sourceDocType !== 'COMPLAINT' ||
+            !formData.sourceReference ||
+            openComplaints.some(c => c.id === formData.sourceReference)
+        ) {
+            return openComplaints;
+        }
+        return [{ id: formData.sourceReference, complainant: 'no longer open', description: '' }, ...openComplaints];
+    }, [openComplaints, formData.sourceDocType, formData.sourceReference]);
+
+    const sourceConfig = getSourceDocConfig(formData.sourceDocType);
 
     const handleChange = (e) => {
         const { name, value } = e.target;
@@ -189,28 +136,27 @@ const IssueForm = () => {
             setFormData(prev => ({
                 ...prev,
                 tradeSection: value,
-                itemId: '',
+                itemKey: '',
                 itemName: '',
-                unit: 'Pieces',
-                returnUnit: 'Pieces'
+                unit: 'Pieces'
+            }));
+            return;
+        }
+
+        if (name === 'itemKey') {
+            const row = itemOptions.find(item => item.key === value);
+            setFormData(prev => ({
+                ...prev,
+                itemKey: value,
+                itemName: row ? row.itemName : '',
+                unit: row ? row.unit : prev.unit
             }));
             return;
         }
 
         if (name === 'sourceDocType') {
+            // A reference of one document type is meaningless for another.
             setFormData(prev => ({ ...prev, sourceDocType: value, sourceReference: '' }));
-            return;
-        }
-
-        if (name === 'itemId') {
-            const item = availableItems.find(s => s.itemId === value);
-            setFormData(prev => ({
-                ...prev,
-                itemId: value,
-                itemName: item ? item.itemName : '',
-                unit: item ? item.unit : prev.unit,
-                returnUnit: item ? item.unit : prev.returnUnit
-            }));
             return;
         }
 
@@ -218,28 +164,25 @@ const IssueForm = () => {
     };
 
     const validate = () => {
-        if (!formData.itemId && !formData.itemName) {
-            return 'Please select an item.';
-        }
-        const issQty = Number(formData.issuedQuantity) || 0;
-        const retQty = Number(formData.returnQuantity) || 0;
-        if (issQty <= 0 && retQty <= 0) {
+        if (!formData.itemKey) return 'Please select an item.';
+
+        const issued = Number(formData.issuedQuantity);
+        const returned = Number(formData.returnQuantity);
+        if (!Number.isFinite(issued) || issued < 0) return 'Issued quantity must be 0 or greater.';
+        if (!Number.isFinite(returned) || returned < 0) return 'Return quantity must be 0 or greater.';
+        if (issued <= 0 && returned <= 0) {
             return 'Either Issued Quantity or Return Quantity must be greater than 0.';
         }
-        if (!formData.issuedTo.trim()) {
-            return '"Issued To / Worker Name" is required.';
+        if (issued > available) {
+            return `Insufficient stock for ${formData.itemName}: ${available} ${formData.unit} available, ` +
+                `${issued} ${formData.unit} requested.`;
         }
-        if (!formData.sourceDocType) {
-            return 'Source Document Type is required.';
-        }
-        if (formData.sourceDocType === 'COMPLAINT') {
-            if (!formData.sourceReference) {
-                return 'Please select an Open Complaint as the source.';
-            }
-        } else if (formData.sourceDocType !== 'ROUTINE_WORK') {
-            if (!formData.sourceReference.trim()) {
-                return `A reference number is required for ${sourceConfig.label}.`;
-            }
+        if (!formData.issuedTo.trim()) return '"Issued To / Handed To" is required.';
+        if (!formData.location.trim()) return 'Location is required.';
+        if (sourceConfig.requiresRef && !formData.sourceReference.trim()) {
+            return sourceConfig.refIsDropdown
+                ? 'Please select an Open Complaint as the source.'
+                : `A reference number is required for ${sourceConfig.label}.`;
         }
         return null;
     };
@@ -254,20 +197,31 @@ const IssueForm = () => {
             return;
         }
 
-        setLoading(true);
-
-        const issQty = Number(formData.issuedQuantity) || 0;
-        const retQty = Number(formData.returnQuantity) || 0;
+        const issued = Number(formData.issuedQuantity) || 0;
+        const returned = Number(formData.returnQuantity) || 0;
 
         const payload = {
-            ...formData,
-            quantity: issQty,
-            issuedQuantity: issQty,
-            returnQuantity: retQty,
-            sourceReference: formData.sourceDocType === 'ROUTINE_WORK' ? '' : formData.sourceReference.trim()
+            issueDate: formData.issueDate,
+            tradeSection: formData.tradeSection,
+            itemId: formData.itemKey,
+            itemName: formData.itemName.trim(),
+            issuedQuantity: issued,
+            returnQuantity: returned,
+            unit: formData.unit,
+            // The API requires the return to be in the issued unit.
+            returnUnit: formData.unit,
+            vehicleNo: formData.vehicleNo.trim(),
+            description: formData.description,
+            issuedTo: formData.issuedTo.trim(),
+            issuedBy: formData.issuedBy.trim(),
+            station: formData.station,
+            location: formData.location.trim(),
+            sourceDocType: formData.sourceDocType,
+            sourceReference: formData.sourceDocType === 'ROUTINE_WORK' ? '' : formData.sourceReference.trim(),
+            remarks: formData.remarks
         };
 
-        // Try API
+        setSaving(true);
         try {
             if (isEdit) {
                 await api.updateIssue(id, payload);
@@ -275,63 +229,48 @@ const IssueForm = () => {
                 await api.createIssue(payload);
             }
             navigate('/issues');
-            return;
-        } catch (apiErr) {
-            console.warn('API call failed, using localStorage fallback:', apiErr);
-        }
-
-        // Fallback: localStorage
-        try {
-            const data = JSON.parse(localStorage.getItem('snglData')) || { issues: [], counters: { issue: 0 } };
-            const now = new Date().toISOString();
-
-            if (isEdit) {
-                const index = data.issues.findIndex(i => i.irNo === id);
-                if (index !== -1) {
-                    data.issues[index] = { ...data.issues[index], ...payload, modifiedBy: 'Admin', modifiedAt: now };
-                }
-            } else {
-                data.counters = data.counters || {};
-                data.counters.issue = (data.counters.issue || 0) + 1;
-                const irNo = `IR-${String(data.counters.issue).padStart(3, '0')}`;
-                data.issues = data.issues || [];
-                data.issues.push({
-                    irNo,
-                    ...payload,
-                    createdBy: 'Admin',
-                    createdAt: now,
-                    modifiedBy: 'Admin',
-                    modifiedAt: now,
-                    isActive: true
-                });
-            }
-
-            localStorage.setItem('snglData', JSON.stringify(data));
-            navigate('/issues');
-        } catch (localErr) {
-            console.error('localStorage save error:', localErr);
-            setError('Failed to save. Please try again.');
+        } catch (err) {
+            setError(err.message || 'Failed to save the issue entry.');
         } finally {
-            setLoading(false);
+            setSaving(false);
         }
     };
+
+    if (stockLoading || (isEdit && issueLoading)) {
+        return <div className="loading">Loading issue form...</div>;
+    }
+
+    if (stockError || issueError) {
+        return (
+            <div className="page-container">
+                <div className="alert alert-danger">
+                    {stockError || issueError}{' '}
+                    {stockError && (
+                        <button type="button" className="btn btn-outline btn-sm" onClick={reloadStock} style={{ marginLeft: '12px' }}>
+                            <FaSync /> Retry
+                        </button>
+                    )}
+                </div>
+                <button type="button" onClick={() => navigate('/issues')} className="btn btn-outline">
+                    <FaArrowLeft /> Back to Issue Register
+                </button>
+            </div>
+        );
+    }
 
     return (
         <div className="page-container">
             <div className="page-header">
                 <h1 className="page-title">{isEdit ? 'Edit Issue Entry' : 'New Issue Entry'}</h1>
                 <div className="page-actions">
-                    <button onClick={() => navigate('/issues')} className="btn btn-outline">
+                    <button type="button" onClick={() => navigate('/issues')} className="btn btn-outline">
                         <FaTimes /> Cancel
                     </button>
                 </div>
             </div>
 
-            {error && (
-                <div style={{ marginBottom: '16px', padding: '12px 16px', background: '#fef2f2', border: '1px solid #fca5a5', borderRadius: '6px', color: '#dc2626' }}>
-                    {error}
-                </div>
-            )}
+            {error && <div className="alert alert-danger">{error}</div>}
+            {complaintsError && <div className="alert alert-warning">{complaintsError}</div>}
 
             <form onSubmit={handleSubmit} className="card">
                 {/* Basic Header Fields */}
@@ -370,21 +309,26 @@ const IssueForm = () => {
                     </h3>
                     <div className="form-row">
                         <div className="form-group" style={{ flex: 2 }}>
-                            <label className="form-label">
-                                Item Name *
-                            </label>
-                            <select name="itemId" value={formData.itemId}
+                            <label className="form-label">Item Name *</label>
+                            <select name="itemKey" value={formData.itemKey}
                                 onChange={handleChange} className="form-control" required>
                                 <option value="">— Select Trade Item —</option>
-                                {availableItems.map(item => (
-                                    <option key={item.itemId} value={item.itemId}>
-                                        {item.itemName} (Stock: {item.currentStock} {item.unit})
+                                {itemOptions.map(item => (
+                                    <option key={item.key} value={item.key}>
+                                        {item.itemName} ({item.unit}) — Stock: {item.currentBalance}
+                                        {item.missing ? ' — not in register' : ''}
                                     </option>
                                 ))}
                             </select>
-                            {selectedStockItem && (
-                                <p style={{ marginTop: '6px', fontSize: '0.8rem', color: selectedStockItem.currentStock > 0 ? '#166534' : '#dc2626', fontWeight: '500' }}>
-                                    Current Store Balance: <strong>{selectedStockItem.currentStock} {selectedStockItem.unit}</strong>
+                            {selectedRow && (
+                                <p style={{ marginTop: '6px', fontSize: '0.8rem', color: available > 0 ? '#166534' : '#b45309', fontWeight: '500' }}>
+                                    Available to issue: <strong>{available} {selectedRow.unit}</strong>
+                                    {selectedRow.missing && ' (this item is not in the Stock Register)'}
+                                </p>
+                            )}
+                            {itemOptions.length === 0 && (
+                                <p className="form-error" style={{ marginTop: '6px' }}>
+                                    No items in this trade yet. Receive material through Cash Purchase or Manual Stock first.
                                 </p>
                             )}
                         </div>
@@ -396,34 +340,27 @@ const IssueForm = () => {
                                 Issued Quantity (Decreases Stock)
                             </label>
                             <input type="number" name="issuedQuantity" value={formData.issuedQuantity}
-                                onChange={handleChange} className="form-control" min="0" />
+                                onChange={handleChange} className="form-control" min="0" step="any" />
                         </div>
                         <div className="form-group">
                             <label className="form-label">Issued Unit</label>
-                            <input
-                                type="text"
-                                name="unit"
-                                value={formData.unit}
-                                className="form-control"
-                                disabled={true}
-                            />
+                            <input type="text" name="unit" value={formData.unit} className="form-control" disabled />
                         </div>
                         <div className="form-group">
                             <label className="form-label" style={{ color: '#059669', fontWeight: '600' }}>
                                 Return Quantity (Increases Stock)
                             </label>
                             <input type="number" name="returnQuantity" value={formData.returnQuantity}
-                                onChange={handleChange} className="form-control" min="0" />
+                                onChange={handleChange} className="form-control" min="0" step="any" />
                         </div>
                         <div className="form-group">
                             <label className="form-label">Return Unit</label>
-                            <select name="returnUnit" value={formData.returnUnit} onChange={handleChange} className="form-control">
-                                {UNITS.map(u => (
-                                    <option key={u} value={u}>{u}</option>
-                                ))}
-                            </select>
+                            <input type="text" value={formData.unit} className="form-control" disabled />
                         </div>
                     </div>
+                    <p style={{ margin: '8px 0 0', fontSize: '0.8rem', color: '#64748b', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <FaInfoCircle /> A return is recorded in the issued unit. To return material in another unit, create a separate entry.
+                    </p>
                 </div>
 
                 <div className="form-row">
@@ -500,19 +437,25 @@ const IssueForm = () => {
 
                     {formData.sourceDocType === 'COMPLAINT' && (
                         <div className="form-group">
-                            <label className="form-label">Select Open Complaint *</label>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', maxWidth: '400px' }}>
+                                <label className="form-label">Select Open Complaint *</label>
+                                <button type="button" className="btn btn-outline btn-sm" onClick={reloadComplaints} title="Reload open complaints">
+                                    <FaSync /> Refresh
+                                </button>
+                            </div>
                             <select
                                 name="sourceReference"
                                 value={formData.sourceReference}
                                 onChange={handleChange}
                                 className="form-control"
+                                style={{ maxWidth: '400px' }}
                                 required
                             >
                                 <option value="">— Select a Complaint —</option>
-                                {openComplaints.length === 0 ? (
+                                {complaintOptions.length === 0 ? (
                                     <option value="" disabled>No Open complaints available</option>
                                 ) : (
-                                    openComplaints.map(c => (
+                                    complaintOptions.map(c => (
                                         <option key={c.id} value={c.id}>
                                             {c.id} — {c.complainant} ({c.description?.slice(0, 50)}{c.description?.length > 50 ? '…' : ''})
                                         </option>
@@ -554,8 +497,8 @@ const IssueForm = () => {
                 </div>
 
                 <div className="form-actions">
-                    <button type="submit" className="btn btn-primary" disabled={loading}>
-                        <FaSave /> {loading ? 'Saving...' : (isEdit ? 'Update Issue' : 'Create Issue Entry')}
+                    <button type="submit" className="btn btn-primary" disabled={saving}>
+                        <FaSave /> {saving ? 'Saving...' : (isEdit ? 'Update Issue' : 'Create Issue Entry')}
                     </button>
                 </div>
             </form>
